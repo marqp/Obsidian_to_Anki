@@ -39,7 +39,7 @@ differ (matching real scans).
 
 A dry-run skips files that did not change since the last scan, so an empty result
 says nothing about them. To compare the whole vault with Anki, for example after
-changing notes in Anki, call `POST /dry-run` with `{"everyFile": true}` or
+changing notes in Anki, run a full dry-run: call `POST /dry-run` with `{"everyFile": true}` or
 `anki_dry_run` with `everyFile` (see the [MCP bridge](../mcp/README.md)). It reads
 every file, compares cited media with Anki's copies, and writes nothing. See
 [parity.md](./parity.md).

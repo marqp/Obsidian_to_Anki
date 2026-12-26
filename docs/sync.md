@@ -22,12 +22,24 @@ Re-scans match by ID: same ID = update in place, scheduling preserved.
 Unknown ID (deleted manually in Anki) → warning `Note with id … does not exist
 in Anki!`, skipped. Remove the stale ID line to re-add as new.
 
+Card text can look like an ID. A number of up to 9 digits is text when:
+
+- it is glued to a word, as in `COVID: 19`; or
+- it follows other text on the last line of a block or of a custom-regexp note, as in
+  `Back: Patient ID: 19`.
+
+A commented ID (`<!--ID: …-->`) or one with 10 or more digits always counts, even if its
+line was joined to the text above. In an inline note, where the ID shares the line with
+the text, `Patient ID: 19` is still read as an ID, so reword it there.
+
 A scan that adds more than 150 notes sends them in parts of about 150 and
 writes each part's IDs before sending the next; a single file is never split.
 If a request fails or times out, the files of the parts already sent keep their
 IDs, so the next scan updates those notes instead of adding them again. Only the
-notes of the part that failed can come back as duplicates. Smaller scans send
-everything in one request.
+notes of the part that failed can come back as duplicates.
+
+Updates and deletes also go in parts of 150, and media in parts of 50 files. If one of
+those parts fails, the scan reports it, and its files are tried again next time.
 
 ## Updating
 

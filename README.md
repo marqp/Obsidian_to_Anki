@@ -52,7 +52,7 @@ The plugin runs on desktop only, and full instructions are in the [docs](./docs/
    </pre>
 3. Restart Anki.
 4. Install the plugin through [BRAT](https://github.com/TfTHacker/obsidian42-brat) by adding `marqp/Obsidian_to_Anki` as a beta plugin. This fork is not listed in Community Plugins.
-5. With Anki running, enable the plugin in Settings → Community plugins. This generates its settings.
+5. Enable the plugin in Settings → Community plugins. If Anki is closed, the plugin reads your note types later, at the first scan.
 
 To sync, use the Anki icon on the ribbon or the `Scan Vault` command. Anki must be running for a scan, unless you turn on `Auto-launch Anki`.
 
@@ -135,7 +135,7 @@ Everything above works as in upstream. This fork adds the following.
 
 - **Dry-run preview**: the `Dry Run` command prints what a scan would add, update, delete or convert, without writing to files or Anki. It also runs headless through the [Obsidian CLI](https://help.obsidian.md/cli): `obsidian "vault=My Vault" command id="obsidian-to-anki-plugin:anki-dry-run"`.
 - **Preview modal**: `Preview Sync` shows the same diff per file, with `Sync now` and `Cancel`. `Confirm Before Sync` (off by default) sends the scan commands through it too.
-- **Whole-vault comparison**: a dry-run skips unchanged files, so an empty result says nothing about them. With `everyFile`, it reads every file and compares fields, tags, decks, note types and the bytes of cited media with Anki, writing nothing. See [parity.md](./docs/parity.md).
+- **Full dry-run**: a dry-run skips unchanged files, so an empty result says nothing about them. With `everyFile`, it reads every file and compares fields, tags, decks, note types and the bytes of cited media with Anki, writing nothing. See [parity.md](./docs/parity.md).
 - **Scan reports**: problems come back as structured issues with the file, the line and the start of the note's text, instead of silent skips. See the [list of kinds](./docs/troubleshooting.md).
 
 An image edited in the vault reaches Anki on the next whole-vault scan, with no note changing. If Anki's copy also changed, or the plugin has no record of what it sent, nothing is overwritten: the scan reports `media-differs`, and [parity.md](./docs/parity.md#when-an-image-changes) explains how to tell which side is right.

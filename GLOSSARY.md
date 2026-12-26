@@ -39,6 +39,10 @@ A **Scan** restricted to one file, a list of files, or a single folder; syncs on
 **Dry-Run**:
 A read-only **Scan** that computes and reports the exact adds, **Updates**, deletes, conversions, and issues without mutating the vault or Anki.
 
+**Full Dry-Run**:
+A **Dry-Run** that skips no file in its scope, changed or not, and also compares each cited **Media Asset** with Anki's copy; the way to check that the vault and Anki match.
+_Avoid_: whole-vault comparison, parity check
+
 **Preview Sync**:
 An interactive **Scan** that runs a **Dry-Run**, shows the resulting changes, media updates, and **Scan Issues** in a confirmation modal, and commits only upon user approval.
 
@@ -86,5 +90,9 @@ The saved fingerprint of the bytes last known to be held by Anki for a **Media A
 _Avoid_: media cache
 
 **Media Collision**:
-Two distinct **Media Assets** (either two vault files or a vault file and an unrecorded file in Anki) competing for the same basename in Anki's flat media folder; never overwritten silently.
+Two distinct vault files competing for the same basename in Anki's flat media folder; settled by renaming one of them.
 _Avoid_: duplicate media, overwrite conflict
+
+**Media Difference**:
+A **Media Asset** whose vault file and Anki copy do not match, with no **Media Record** that tells which side is right; never overwritten, and settled by the user choosing a side.
+_Avoid_: media collision (when one side is Anki), media conflict

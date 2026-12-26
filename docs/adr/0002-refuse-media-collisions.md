@@ -1,6 +1,6 @@
 # Refuse basename media collisions instead of overwriting or renaming
 
-Anki stores all **Media Assets** in a single flat folder keyed by basename, whereas an Obsidian vault organizes files in directories. When two distinct vault files compete for the same basename—or a newly referenced vault file shares a basename with an unrecorded file already in Anki—the scan refuses to overwrite silently and reports an actionable **Scan Issue** (`media-collision` / `media-differs`).
+Anki stores all **Media Assets** in a single flat folder keyed by basename, whereas an Obsidian vault organizes files in directories. When two distinct vault files compete for the same basename—or a newly referenced vault file shares a basename with an unrecorded file already in Anki—the scan refuses to overwrite silently and reports an actionable **Scan Issue**: a **Media Collision** (`media-collision`) between two vault files, or a **Media Difference** (`media-differs`) when the vault and Anki hold different files under one name.
 
 ## Considered Options
 
