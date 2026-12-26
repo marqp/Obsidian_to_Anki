@@ -2,7 +2,7 @@ import { Notice, Plugin, TFile, TFolder, addIcon } from 'obsidian'
 import * as AnkiConnect from './src/anki'
 import { PluginSettings, StoredPluginData } from './src/interfaces/settings-interface'
 import { DEFAULT_IGNORED_FILE_GLOBS, SettingsTab } from './src/settings'
-import { ANKI_ICON } from './src/constants'
+import { ANKI_ICON, NOTE_ID_PATTERN } from './src/constants'
 import { FileHashes, createFileData, isStatUnchanged, mapConcurrent, pruneFileHashes } from './src/scan-optimizations'
 import type { MediaRecords } from './src/media-records'
 import { applyImport, previewImport, type ImportOptions, type ImportResult, type ImportVault } from './src/anki-import'
@@ -414,7 +414,7 @@ export default class MyPlugin extends Plugin {
 			}
 		}
 		await mapConcurrent(toRead, 8, async (file) => {
-			for (const match of (await this.app.vault.cachedRead(file)).matchAll(/ID: (\d+)/g)) {
+			for (const match of (await this.app.vault.cachedRead(file)).matchAll(new RegExp(NOTE_ID_PATTERN, 'g'))) {
 				ids.add(parseInt(match[1], 10))
 			}
 		})

@@ -146,7 +146,8 @@ CI (`ci.yml`, pnpm): version sync (`manifest.json` + `package.json` + `versions.
   negligible (~0.12ms/file), so cost was not the blocker — regression surface was. The one
   exception: `getNoteIdsInFile` ignores IDs inside closed fenced code blocks, so a doc example like
   ` ```<!--ID: 999-->``` ` can never shield a phantom note from orphan deletion. The ID of a whole
-  `START...END` block still counts there, because the parser syncs that block. Do not
+  `START...END` block still counts there, because the parser syncs that block. `scanDeletions` and `removeEmpties`
+  likewise skip a DELETE line inside a closed fence. Do not
   re-propose primary-scan shielding without re-running the spike matrix (fence-in-card,
   card-in-fence, unclosed fence, inline `::`, E2E fixture audit).
 

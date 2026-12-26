@@ -54,6 +54,7 @@ ID: 123456789
 ```
 
 Separate from other blocks with blank lines, or `DELETE` reads as card text.
+A `DELETE` inside a closed fenced code block is an example: it deletes nothing.
 
 **Orphan deletion (fork, `Delete Removed Notes`, on by default):** removing a
 `START…END` block deletes its card on the next scan — no `DELETE` line needed.
