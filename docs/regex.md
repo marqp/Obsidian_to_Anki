@@ -5,7 +5,7 @@
 
 ## Rules
 
-- One regexp per note type, pasted into `CUSTOM_REGEXPS` (plugin settings) or config file (script).
+- One regexp per note type, pasted into `CUSTOM_REGEXPS` (Settings → Notes).
 - Capture groups map to fields in order: 1st group → 1st field, 2nd → 2nd, etc.
   Count must match the note type's field count.
 - Compiled with the multiline flag: `^` matches line starts.

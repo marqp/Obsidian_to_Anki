@@ -54,7 +54,7 @@ or the two-line form. Same spacing rule: space-separated, no prefix.
 (default off) — otherwise they stay literal text. Unicode tags supported
 (`café`, `日本語`).
 
-## Folder rules (plugin only)
+## Folder rules
 
 - **Folder deck:** deck for the folder; blank defers to parent, then global default.
 - **Folder tags:** space-separated, inherited by subfolders.

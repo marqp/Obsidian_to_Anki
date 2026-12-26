@@ -46,7 +46,7 @@ a warning naming both types.
 
 ## Deleting
 
-Explicit (both engines):
+Explicit:
 
 ```text
 DELETE
@@ -69,7 +69,7 @@ do not count.
 
 ## Data file
 
-Plugin `data.json` (script: `obsidian_to_anki_data.json`) stores:
+Plugin `data.json` stores:
 
 - `Added Media`: filenames already uploaded (skip re-upload while Anki still has them).
 - `Media Records`: per link `{ path, hash, mtime, size }`, the SHA-256 of what Anki
