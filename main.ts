@@ -3,7 +3,7 @@ import * as AnkiConnect from './src/anki'
 import { PluginSettings, StoredPluginData } from './src/interfaces/settings-interface'
 import { DEFAULT_IGNORED_FILE_GLOBS, SettingsTab } from './src/settings'
 import { ANKI_ICON } from './src/constants'
-import { FileHashes, createFileData, pruneFileHashes } from './src/scan-optimizations'
+import { FileHashes, createFileData, isStatUnchanged, mapConcurrent, pruneFileHashes } from './src/scan-optimizations'
 import type { MediaRecords } from './src/media-records'
 import { applyImport, previewImport, type ImportOptions, type ImportResult, type ImportVault } from './src/anki-import'
 import { settingToData } from './src/setting-to-data'
@@ -49,12 +49,14 @@ export default class MyPlugin extends Plugin {
 	media_records: MediaRecords = {}
 	file_hashes: FileHashes = {}
 	schedule_id?: number
+	private scheduleCleanupRegistered = false
 	private apiServer?: LocalApiServer
 	private apiTimer?: number
 	/** Serialises start/stop so rapid setting changes never race on the port. */
 	private apiQueue: Promise<void> = Promise.resolve()
 	private saveTimer?: number
 	private orchestrator?: ScanOrchestrator
+	private unloaded = false
 
 	async getDefaultSettings(): Promise<PluginSettings> {
 		const settings: PluginSettings = {
@@ -74,7 +76,7 @@ export default class MyPlugin extends Plugin {
 				'Frozen Fields Line': 'FROZEN'
 			},
 			Defaults: buildDefaults() as PluginSettings['Defaults'],
-			IGNORED_FILE_GLOBS: DEFAULT_IGNORED_FILE_GLOBS
+			IGNORED_FILE_GLOBS: [...DEFAULT_IGNORED_FILE_GLOBS]
 		}
 		/*Making settings from scratch, so need note types*/
 		this.note_types = (await AnkiConnect.invoke('modelNames')) as Array<string>
@@ -91,22 +93,21 @@ export default class MyPlugin extends Plugin {
 
 	async generateFieldsDict(): Promise<Record<string, string[]>> {
 		const fields_dict: Record<string, string[]> = {}
-		for (const note_type of this.note_types) {
-			const field_names: string[] = (await AnkiConnect.invoke('modelFieldNames', {
+		await mapConcurrent(this.note_types, 6, async (note_type) => {
+			fields_dict[note_type] = (await AnkiConnect.invoke('modelFieldNames', {
 				modelName: note_type
 			})) as string[]
-			fields_dict[note_type] = field_names
-		}
+		})
 		return fields_dict
 	}
 
 	async saveDefault(): Promise<void> {
 		const default_sets = await this.getDefaultSettings()
-		this.saveData({
+		await this.saveData({
 			settings: default_sets,
 			'Added Media': [],
 			'File Hashes': {},
-			fields_dict: {}
+			fields_dict: this.fields_dict
 		})
 	}
 
@@ -118,11 +119,11 @@ export default class MyPlugin extends Plugin {
 		if (current_data == null || typeof current_data.settings !== 'object' || current_data.settings === null) {
 			new Notice('Need to connect to Anki generate default settings...')
 			const default_sets = await this.getDefaultSettings()
-			this.saveData({
+			await this.saveData({
 				settings: default_sets,
 				'Added Media': [],
 				'File Hashes': {},
-				fields_dict: {}
+				fields_dict: this.fields_dict
 			})
 			new Notice('Default settings successfully generated!')
 			return migrateSettings(default_sets).settings
@@ -178,6 +179,9 @@ export default class MyPlugin extends Plugin {
 	 * so a request in progress is not cut off for nothing.
 	 */
 	async onExternalSettingsChange(): Promise<void> {
+		if (this.unloaded || !this.settings) {
+			return
+		}
 		const snapshot = (await this.loadData()) as StoredPluginData | null
 		if (snapshot == null || typeof snapshot.settings !== 'object' || snapshot.settings === null) {
 			return
@@ -198,8 +202,11 @@ export default class MyPlugin extends Plugin {
 	}
 
 	async saveAllData(): Promise<void> {
+		if (!this.settings) {
+			return
+		}
 		this.syncTransportKey()
-		this.saveData({
+		await this.saveData({
 			settings: this.settings,
 			'Added Media': this.added_media,
 			'Media Records': this.media_records,
@@ -238,14 +245,30 @@ export default class MyPlugin extends Plugin {
 		const regexp_section = this.settings['CUSTOM_REGEXPS']
 		// For new note types
 		for (const note_type of this.note_types) {
-			this.settings['CUSTOM_REGEXPS'][note_type] = regexp_section.hasOwnProperty(note_type)
-				? regexp_section[note_type]
-				: ''
+			const isNew = !Object.prototype.hasOwnProperty.call(regexp_section, note_type)
+			this.settings['CUSTOM_REGEXPS'][note_type] = isNew ? '' : regexp_section[note_type]
+			if (isNew && !Object.prototype.hasOwnProperty.call(this.settings.FILE_LINK_FIELDS, note_type)) {
+				const firstField = this.fields_dict[note_type]?.[0]
+				if (firstField) {
+					this.settings.FILE_LINK_FIELDS[note_type] = firstField
+				}
+			}
 		}
 		// Removing old note types
+		const knownTypes = new Set(this.note_types)
 		for (const note_type of Object.keys(this.settings['CUSTOM_REGEXPS'])) {
-			if (!this.note_types.includes(note_type)) {
+			if (!knownTypes.has(note_type)) {
 				delete this.settings['CUSTOM_REGEXPS'][note_type]
+			}
+		}
+		for (const note_type of Object.keys(this.settings['FILE_LINK_FIELDS'])) {
+			if (!knownTypes.has(note_type)) {
+				delete this.settings['FILE_LINK_FIELDS'][note_type]
+			}
+		}
+		for (const note_type of Object.keys(this.settings['CONTEXT_FIELDS'])) {
+			if (!knownTypes.has(note_type)) {
+				delete this.settings['CONTEXT_FIELDS'][note_type]
 			}
 		}
 	}
@@ -320,10 +343,18 @@ export default class MyPlugin extends Plugin {
 			window.clearInterval(this.schedule_id)
 			this.schedule_id = undefined
 		}
+		if (!this.scheduleCleanupRegistered && typeof this.register === 'function') {
+			this.scheduleCleanupRegistered = true
+			this.register(() => {
+				if (this.schedule_id !== undefined) {
+					window.clearInterval(this.schedule_id)
+					this.schedule_id = undefined
+				}
+			})
+		}
 		const minutes = this.settings.Defaults['Scheduling Interval']
 		if (minutes > 0) {
 			this.schedule_id = window.setInterval(() => void this.scanVault(), minutes * 60 * 1000)
-			this.registerInterval(this.schedule_id)
 		}
 	}
 
@@ -336,6 +367,12 @@ export default class MyPlugin extends Plugin {
 			}
 		}
 		return null
+	}
+
+	/** Vault Markdown file for an API-supplied path, or null when missing or not Markdown. */
+	private apiMarkdownFile(path: string): TFile | null {
+		const file = this.apiFile(path)
+		return file !== null && file.extension === 'md' ? file : null
 	}
 
 	/** The folder at `path`, in either Unicode form; null when there is none. */
@@ -365,11 +402,22 @@ export default class MyPlugin extends Plugin {
 	/** Every note ID written in the vault, scanned folder or not, so nothing gets imported twice. */
 	private async idsInVault(): Promise<Set<number>> {
 		const ids = new Set<number>()
+		const toRead: TFile[] = []
 		for (const file of this.app.vault.getMarkdownFiles()) {
+			const entry = this.file_hashes?.[file.path]
+			if (isStatUnchanged(file.stat, entry) && Array.isArray(entry.noteIds)) {
+				for (const id of entry.noteIds) {
+					ids.add(id)
+				}
+			} else {
+				toRead.push(file)
+			}
+		}
+		await mapConcurrent(toRead, 8, async (file) => {
 			for (const match of (await this.app.vault.cachedRead(file)).matchAll(/ID: (\d+)/g)) {
 				ids.add(parseInt(match[1], 10))
 			}
-		}
+		})
 		return ids
 	}
 
@@ -439,6 +487,10 @@ export default class MyPlugin extends Plugin {
 					await vault.process(file, edit)
 				}
 			},
+			urlFor: (path) =>
+				defaults['Add File Link']
+					? `obsidian://open?vault=${encodeURIComponent(vault.getName())}&file=${encodeURIComponent(path)}`
+					: '',
 			data: createFileData(data, defaults.Deck, []),
 			syntax: {
 				beginNote: syntax['Begin Note'],
@@ -458,13 +510,24 @@ export default class MyPlugin extends Plugin {
 		const { Defaults: defaults, Syntax: syntax } = this.settings
 		const data = await settingToData(this.app, this.settings, this.fields_dict)
 		const scanned = defaults['Scan Directories'][0] ?? ''
+		// Case-insensitive existence check prevents mid-import create() collisions on macOS/Windows.
+		const existingLower =
+			typeof this.app.vault.getFiles === 'function'
+				? new Set(this.app.vault.getFiles().map((file) => file.path.toLowerCase()))
+				: null
 		return {
 			folder: `${scanned === '' ? '' : `${scanned}/`}Importados`,
 			defaultDeck: defaults.Deck,
 			beginNote: syntax['Begin Note'],
+			endNote: syntax['End Note'],
+			targetDeckLine: syntax['Target Deck Line'],
+			idComments: defaults['ID Comments'],
 			reservedWords: this.reservedWords(),
 			dataFor: (deck) => createFileData(data, deck, []),
-			pathExists: (path) => this.app.vault.getAbstractFileByPath(path) !== null,
+			pathExists: (path) =>
+				existingLower !== null
+					? existingLower.has(path.toLowerCase())
+					: this.app.vault.getAbstractFileByPath(path) !== null,
 			...(subjects === undefined
 				? {}
 				: { subjects: new Map(Object.entries(subjects).map(([id, subject]) => [parseInt(id, 10), subject])) })
@@ -476,7 +539,7 @@ export default class MyPlugin extends Plugin {
 			status: () => probeAnkiStatus(),
 			scan: () => this.scanVault(),
 			scanFile: async (path) => {
-				const file = this.apiFile(path)
+				const file = this.apiMarkdownFile(path)
 				return file === null ? null : await this.scanVault(file)
 			},
 			scanFolder: async (path) => {
@@ -487,8 +550,8 @@ export default class MyPlugin extends Plugin {
 				return await this.scanVault(markdownFilesIn(folder))
 			},
 			scanFiles: async (paths) => {
-				const files = paths.map((path) => this.apiFile(path))
-				const missing = paths.filter((_, index) => files[index]?.extension !== 'md')
+				const files = paths.map((path) => this.apiMarkdownFile(path))
+				const missing = paths.filter((_, index) => files[index] === null)
 				if (missing.length > 0) {
 					return { missing }
 				}
@@ -498,7 +561,7 @@ export default class MyPlugin extends Plugin {
 				if (path === undefined) {
 					return await this.dryRun(undefined, everyFile, includeDiff)
 				}
-				const file = this.apiFile(path)
+				const file = this.apiMarkdownFile(path)
 				return file === null ? null : await this.dryRun(file, everyFile, includeDiff)
 			},
 			validate: async ({ path, content }) => {
@@ -509,7 +572,7 @@ export default class MyPlugin extends Plugin {
 				if (path === undefined) {
 					return await orchestrator.validate()
 				}
-				const file = this.apiFile(path)
+				const file = this.apiMarkdownFile(path)
 				return file === null ? null : await orchestrator.validate({ file })
 			},
 			scanState: () => {
@@ -561,13 +624,13 @@ export default class MyPlugin extends Plugin {
 					})
 				),
 			occlusionPull: async (request) => {
-				const dependencies = await this.pullDependencies()
 				if (!request.apply) {
-					return await pullOcclusions(request, dependencies)
+					return await pullOcclusions(request, await this.pullDependencies())
 				}
-				// The guard is ours while the masks are written, so the pull must not wait for itself.
+				// Construct dependencies inside exclusive() so sourceOf reflects the latest scan state.
 				return await this.scanOrchestrator().exclusive(
-					async () => await pullOcclusions(request, { ...dependencies, isScanning: () => false }),
+					async () =>
+						await pullOcclusions(request, { ...(await this.pullDependencies()), isScanning: () => false }),
 					() => ({ blocked: [SCAN_RUNNING], differences: [], notInVault: [], pulled: [], problems: [] })
 				)
 			}
@@ -579,24 +642,27 @@ export default class MyPlugin extends Plugin {
 	 * one if enabled. Serialised through apiQueue; failures become a Notice.
 	 */
 	restartApiServer(): Promise<void> {
-		this.apiQueue = this.apiQueue.then(() => this.applyApiSettings())
+		this.apiQueue = this.apiQueue.catch(() => undefined).then(() => this.applyApiSettings())
 		return this.apiQueue
 	}
 
 	/** Debounced restart for text inputs (port/token fire per keystroke). */
-	scheduleApiRestart(): void {
+	scheduleApiRestart(onDone?: () => void): void {
 		if (this.apiTimer !== undefined) {
 			window.clearTimeout(this.apiTimer)
 		}
 		this.apiTimer = window.setTimeout(() => {
 			this.apiTimer = undefined
-			void this.restartApiServer()
+			void this.restartApiServer().then(() => onDone?.())
 		}, 600)
 	}
 
 	private async applyApiSettings(): Promise<void> {
 		await this.apiServer?.stop()
 		this.apiServer = undefined
+		if (this.unloaded || !this.settings) {
+			return
+		}
 		const defaults = this.settings.Defaults
 		if (defaults['Local API'] !== true) {
 			return
@@ -649,11 +715,14 @@ export default class MyPlugin extends Plugin {
 			return
 		}
 
+		this.syncTransportKey()
 		this.note_types = Object.keys(this.settings['CUSTOM_REGEXPS'])
+		let generatedFieldsDict = false
 		if (Object.keys(this.fields_dict).length == 0) {
 			new Notice('Need to connect to Anki to generate fields dictionary...')
 			try {
 				this.fields_dict = await this.generateFieldsDict()
+				generatedFieldsDict = true
 				new Notice('Fields dictionary successfully generated!')
 			} catch (e) {
 				// Non-fatal: settings are loaded, the dictionary is rebuilt
@@ -666,7 +735,9 @@ export default class MyPlugin extends Plugin {
 		this.added_media = await this.loadAddedMedia(snapshot)
 		this.media_records = snapshot?.['Media Records'] ?? {}
 		this.file_hashes = await this.loadFileHashes(snapshot)
-		this.syncTransportKey()
+		if (generatedFieldsDict) {
+			await this.saveAllData()
+		}
 
 		this.addSettingTab(new SettingsTab(this.app, this))
 		this.startSchedule()
@@ -674,17 +745,28 @@ export default class MyPlugin extends Plugin {
 
 		const orchestrator = this.scanOrchestrator()
 
+		const runCommand = async (label: string, work: () => Promise<unknown>): Promise<void> => {
+			try {
+				await work()
+			} catch (error) {
+				console.error(`[Obsidian_to_Anki] ${label} failed:`, error)
+				new Notice(`${label} failed: ${error instanceof Error ? error.message : String(error)}`, 10000)
+			}
+		}
+
 		registerPluginCommands(this, {
-			onScanVault: async () => {
-				await orchestrator.scanVault(undefined)
-			},
-			onScanFile: async () => {
-				await orchestrator.scanVault(this.app.workspace.getActiveFile())
-			},
-			onDryRun: async () => {
-				await orchestrator.runDryRun()
-			},
-			onPreviewSync: () => orchestrator.runPreviewSync(undefined),
+			onScanVault: () => runCommand('Scan Vault', () => orchestrator.scanVault(undefined)),
+			onScanFile: () =>
+				runCommand('Scan Current File', async () => {
+					const active = this.app.workspace.getActiveFile()
+					if (active !== null && active.extension !== 'md') {
+						new Notice('Active file is not a Markdown file.')
+						return
+					}
+					await orchestrator.scanVault(active)
+				}),
+			onDryRun: () => runCommand('Dry Run', () => orchestrator.runDryRun()),
+			onPreviewSync: () => runCommand('Preview Sync', () => orchestrator.runPreviewSync(undefined)),
 			onOpenNote: (editor, mode) =>
 				openNoteInAnki(
 					{
@@ -698,6 +780,7 @@ export default class MyPlugin extends Plugin {
 	}
 
 	async onunload() {
+		this.unloaded = true
 		console.log('Saving settings for Obsidian_to_Anki...')
 		if (this.saveTimer !== undefined) {
 			window.clearTimeout(this.saveTimer)
@@ -707,9 +790,9 @@ export default class MyPlugin extends Plugin {
 			window.clearTimeout(this.apiTimer)
 			this.apiTimer = undefined
 		}
-		await this.apiQueue
+		await this.apiQueue.catch(() => undefined)
 		await this.apiServer?.stop()
 		this.apiServer = undefined
-		this.saveAllData()
+		await this.saveAllData()
 	}
 }

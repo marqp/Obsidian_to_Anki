@@ -58,7 +58,7 @@ describe('startSchedule', () => {
 
 	it('scans on the configured cadence and replaces the previous timer', async () => {
 		const plugin = withInterval(5)
-		const scan = vi.spyOn(plugin, 'scanVault').mockResolvedValue(undefined)
+		const scan = vi.spyOn(plugin, 'scanVault').mockResolvedValue({} as ScanReport)
 		plugin.startSchedule()
 		const first = plugin.schedule_id
 		plugin.startSchedule()
@@ -69,7 +69,7 @@ describe('startSchedule', () => {
 
 	it('stops the timer when the interval is set back to 0', async () => {
 		const plugin = withInterval(5)
-		const scan = vi.spyOn(plugin, 'scanVault').mockResolvedValue(undefined)
+		const scan = vi.spyOn(plugin, 'scanVault').mockResolvedValue({} as ScanReport)
 		plugin.startSchedule()
 		plugin.settings.Defaults['Scheduling Interval'] = 0
 		plugin.startSchedule()
@@ -153,6 +153,16 @@ describe('Local API scan handlers', () => {
 		})
 		expect(scanVault).not.toHaveBeenCalled()
 	})
+
+	it('rejects non-Markdown paths in scanFile, dryRun, and validate', async () => {
+		const image = file('heart.png')
+		const { handlers, scanVault } = pluginWith([image])
+
+		expect(await handlers.scanFile('heart.png')).toBeNull()
+		expect(await handlers.dryRun('heart.png', false, false)).toBeNull()
+		expect(await handlers.validate({ path: 'heart.png' })).toBeNull()
+		expect(scanVault).not.toHaveBeenCalled()
+	})
 })
 
 describe('onExternalSettingsChange', () => {
@@ -198,7 +208,7 @@ describe('onExternalSettingsChange', () => {
 		expect(plugin.note_types).toEqual(['Basic', 'Cloze'])
 		expect(plugin.fields_dict).toEqual({ Basic: ['Front', 'Back'] })
 		expect(plugin.file_hashes).toBe(hashes)
-		expect(plugin.file_hashes['a.md']?.noteIds).toEqual([1])
+		expect((plugin.file_hashes['a.md'] as { noteIds?: number[] })?.noteIds).toEqual([1])
 		expect(plugin.added_media).toEqual(['img.png'])
 		expect(plugin.media_records).toEqual({ 'img.png': { hash: 'x' } })
 		expect(startSchedule).not.toHaveBeenCalled()
@@ -254,7 +264,7 @@ describe('onExternalSettingsChange', () => {
 		await plugin.onExternalSettingsChange()
 
 		expect(plugin.settings).toBe(settings)
-		expect(plugin.file_hashes['a.md']?.noteIds).toEqual([1])
+		expect((plugin.file_hashes['a.md'] as { noteIds?: number[] })?.noteIds).toEqual([1])
 		expect(startSchedule).not.toHaveBeenCalled()
 		expect(restartApiServer).not.toHaveBeenCalled()
 	})
@@ -268,5 +278,29 @@ describe('onExternalSettingsChange', () => {
 		await plugin.onExternalSettingsChange()
 
 		expect(plugin.settings.Defaults['Confirm Before Sync']).toBe(false)
+	})
+
+	it('does not crash on onunload or onExternalSettingsChange when settings never loaded', async () => {
+		const plugin = makePlugin()
+		vi.spyOn(plugin, 'loadData').mockResolvedValue(null)
+		await expect(plugin.onExternalSettingsChange()).resolves.toBeUndefined()
+		await expect(plugin.onunload()).resolves.toBeUndefined()
+		expect(plugin.saveData).not.toHaveBeenCalled()
+	})
+
+	it('awaits saveData inside saveAllData', async () => {
+		const { plugin } = await loaded()
+		let resolved = false
+		vi.spyOn(plugin, 'saveData').mockImplementation(
+			() =>
+				new Promise<void>((resolve) => {
+					setTimeout(() => {
+						resolved = true
+						resolve()
+					}, 10)
+				})
+		)
+		await plugin.saveAllData()
+		expect(resolved).toBe(true)
 	})
 })
