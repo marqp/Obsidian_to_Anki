@@ -5,16 +5,15 @@ export default {
 	plugins: ['@stryker-mutator/vitest-runner'],
 	reporters: ['progress', 'clear-text', 'html', 'json'],
 	mutate: [
-	// Mutation scope mirrors the coverage gate: engine modules only.
-	// settings.ts and ui/dry-run-modal.ts stay out (Obsidian-UI, no DOM in
-	// tests; the modal's view-model dry-run-view.ts is fully covered).
-	'src/anki.ts',
-	'src/anki-launch.ts',
-	'src/commands.ts',
-	'src/constants.ts',
-	'src/defaults-meta.ts',
-	'src/dry-run.ts',
-	'src/dry-run-view.ts',
+		// Mutation scope mirrors the coverage gate: engine modules plus dry-run-modal.
+		// settings.ts stays out (Obsidian-UI, no full DOM in tests).
+		'src/anki.ts',
+		'src/anki-launch.ts',
+		'src/commands.ts',
+		'src/constants.ts',
+		'src/defaults-meta.ts',
+		'src/dry-run.ts',
+		'src/dry-run-view.ts',
 		'src/file.ts',
 		'src/files-manager.ts',
 		'src/format.ts',
@@ -25,6 +24,7 @@ export default {
 		'src/scan-optimizations.ts',
 		'src/scan-orchestrator.ts',
 		'src/setting-to-data.ts',
+		'src/ui/dry-run-modal.ts',
 		'src/ui/settings-migration.ts',
 		'src/anki-import.ts',
 		'src/anki-read.ts',

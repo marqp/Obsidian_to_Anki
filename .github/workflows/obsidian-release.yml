@@ -1,14 +1,13 @@
 name: Release Obsidian Plugin
 
 env:
-  PLUGIN_NAME: obsidian-to-anki-plugin # Change this to match the id of your plugin.
+  PLUGIN_NAME: obsidian-to-anki-plugin
 
 on:
   workflow_dispatch:
   push:
-    # Sequence of patterns matched against refs/tags
     tags:
-    - '*' # Push events to matching any tag format, i.e. 1.0, 20.15.10
+      - '*'
 
 jobs:
   build:
@@ -21,48 +20,62 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # otherwise, you will failed to push refs to dest repo
+          fetch-depth: 0
       - name: Install pnpm
         uses: pnpm/action-setup@v5
-        with:
-          version: 11.21.0
-      - name: Use Node.js
+      - name: Use Node.js 22.x
         uses: actions/setup-node@v7
         with:
-          node-version: "22.x" # You might need to adjust this value to your own version.
+          node-version: '22.x'
           cache: 'pnpm'
 
-      # Get the version number and put it in an environment file
-      - name: Get Version
-        id: version
+      - name: Verify version matches tag
         run: |
-          echo "tag=$(git describe --tags $(git rev-list --tags --max-count=1))" >> $GITHUB_ENV
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG=$(node -p "require('./manifest.json').version")
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_ENV"
+          TAG="${TAG}" node -e "
+            const tag = process.env.TAG;
+            const manifest = require('./manifest.json');
+            const pkg = require('./package.json').version;
+            const versions = require('./versions.json');
+            if (manifest.version !== pkg || manifest.version !== tag || versions[tag] !== manifest.minAppVersion) {
+              console.error('Release version mismatch:', { tag, manifest: manifest.version, pkg, versionsEntry: versions[tag] });
+              process.exit(1);
+            }
+          "
 
-      # Build the plugin
-      - name: Build
-        id: build
+      - name: Install, verify & build
         run: |
           pnpm install --frozen-lockfile
+          pnpm exec tsc6 --noEmit
+          pnpm exec tsc --noEmit
+          pnpm run typecheck:tests
+          pnpm run lint
+          pnpm run lint:knip
+          pnpm run format:check
+          pnpm test
           pnpm run build
 
-      # Package the required files into a zip
       - name: Package
         run: |
-          mkdir ${{ env.PLUGIN_NAME }}
-          cp main.js manifest.json styles.css README.md ${{ env.PLUGIN_NAME }}
-          zip -r ${{ env.PLUGIN_NAME }}-${{ env.tag }}.zip ${{ env.PLUGIN_NAME }}
+          mkdir -p "${PLUGIN_NAME}"
+          cp main.js manifest.json styles.css README.md "${PLUGIN_NAME}/"
+          zip -r "${PLUGIN_NAME}-${tag}.zip" "${PLUGIN_NAME}"
 
-      # Supply-chain provenance for the built bundle (verify with
+      # Supply-chain provenance for the built release artifacts (verify with
       # `gh attestation verify main.js --repo marqp/Obsidian_to_Anki`).
       - name: Attest build provenance
         uses: actions/attest@v4
         with:
-          subject-path: 'main.js, manifest.json'
+          subject-path: 'main.js, manifest.json, styles.css, ${{ env.PLUGIN_NAME }}-${{ env.tag }}.zip'
 
       - name: Release
         uses: softprops/action-gh-release@v3
         with:
-          # main.css
           generate_release_notes: true
           draft: true
           files: |

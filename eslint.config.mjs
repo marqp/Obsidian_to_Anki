@@ -54,6 +54,7 @@ export default tsPlugin.config(
 				console: 'readonly',
 				fetch: 'readonly',
 				URL: 'readonly',
+				AbortController: 'readonly',
 				AbortSignal: 'readonly'
 			}
 		}
@@ -69,10 +70,7 @@ export default tsPlugin.config(
 		rules: {
 			'@typescript-eslint/no-explicit-any': 'off',
 			'@typescript-eslint/no-non-null-assertion': 'off',
-			'@typescript-eslint/no-unused-vars': [
-				'warn',
-				{ argsIgnorePattern: '^_', varsIgnorePattern: '^_' }
-			],
+			'@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
 			'no-prototype-builtins': 'off',
 			'no-useless-assignment': 'off'
 		}
