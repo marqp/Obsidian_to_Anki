@@ -73,7 +73,7 @@ describe('custom regexp with managed IDs (search_id path)', () => {
 		expect(file.pendingAdds).toEqual([])
 	})
 
-	it('warn-skips an unknown ID without adding or editing', () => {
+	it('warn-skips an unknown ID without adding or editing and records stale-note-id', () => {
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 		const file = scanAll(
 			'Q::qr\nA::ar\n<!--ID: 999999-->',
@@ -82,7 +82,18 @@ describe('custom regexp with managed IDs (search_id path)', () => {
 
 		expect(file.regex_notes_to_add).toEqual([])
 		expect(file.notes_to_edit).toEqual([])
+		expect(file.parseIssues).toEqual([expect.objectContaining({ kind: 'stale-note-id', noteId: 999999 })])
 		expect(warnSpy.mock.calls.some((args) => args.map(String).join(' ').includes('999999'))).toBe(true)
+	})
+
+	it('records invalid-custom-regexp and unknown-note-type instead of crashing', () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+		const bad = scanAll('Q::a\nA::b', testFileData({ custom_regexps: { Basic: '([' } }))
+		expect(bad.parseIssues).toEqual([expect.objectContaining({ kind: 'invalid-custom-regexp' })])
+
+		const missingModel = scanAll('Q::a\nA::b', testFileData({ custom_regexps: { GoneModel: CUSTOM_QA } }))
+		expect(missingModel.parseIssues).toEqual([expect.objectContaining({ kind: 'unknown-note-type' })])
+		expect(missingModel.regex_notes_to_add).toEqual([])
 	})
 
 	it('Cloze custom without cloze pops the span and adds nothing', () => {

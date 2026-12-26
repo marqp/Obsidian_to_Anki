@@ -38,6 +38,7 @@ function managerFor(setup: Setup) {
 	const port = {
 		read: async () => '',
 		process: vi.fn(),
+		markdownFiles: () => [],
 		getCache: () => ({}),
 		getFirstLinkpathDest: (link: string) => {
 			const path = (setup.resolves ?? {})[link] ?? (setup.resolves === undefined ? link : undefined)

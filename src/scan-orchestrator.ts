@@ -1,4 +1,5 @@
 import { App, TFile, TFolder } from 'obsidian'
+import * as AnkiConnect from './anki'
 import { settingToData } from './setting-to-data'
 import { FileManager, ScanCancelledError, type ScanControl, type ScanIssue } from './files-manager'
 import type { MediaRecords } from './media-records'
@@ -306,6 +307,9 @@ export class ScanOrchestrator {
 			return await this.reportDryRun(manager, totalFiles, control.everyFile === true, media, control.includeDiff)
 		}
 		if (wholeVault) {
+			if (typeof manager.pruneDeletedMedia === 'function') {
+				manager.pruneDeletedMedia()
+			}
 			await manager.refreshChangedMedia()
 		}
 		if (manager.ownFiles.length === 0) {
@@ -329,8 +333,13 @@ export class ScanOrchestrator {
 		if (resent.length > 0) {
 			await manager.syncToAnkiWeb()
 		}
-		if (manager.mediaRecordsChanged) {
-			this.env.commitScanResults(Array.from(manager.added_media_set), {}, manager.mediaRecords)
+		const refreshed = typeof manager.hasRefreshedStats === 'function' && manager.hasRefreshedStats()
+		if (manager.mediaRecordsChanged || refreshed) {
+			this.env.commitScanResults(
+				Array.from(manager.added_media_set),
+				refreshed ? manager.getHashes() : {},
+				manager.mediaRecords
+			)
 		}
 		const issues = manager.scanIssues
 		if (resent.length === 0 && issues.length === 0) {
@@ -372,16 +381,59 @@ export class ScanOrchestrator {
 		} finally {
 			progress.close()
 		}
-		if (manager.ownFiles.length === 0) {
+		const wholeVault = file === undefined || file === null
+		const media =
+			wholeVault && typeof manager.planChangedMedia === 'function'
+				? await manager.planChangedMedia()
+				: NO_MEDIA_PLAN
+		if (manager.ownFiles.length === 0 && media.resent.length === 0 && media.issues.length === 0) {
 			return { status: 'empty' }
 		}
+		const supportsUpdateNoteModel = await this.supportsModelConversion(manager)
 		const summary = await collectDryRunState(manager.ownFiles, {
 			hasNoteTypeChanges: manager.data.allow_note_type_changes,
+			supportsUpdateNoteModel,
 			orphanNoteIds: manager.orphanNoteIds,
 			orphanFileById: manager.orphanFileById()
 		})
 		summary.filesTotal = totalFiles
-		return { status: 'ready', summary, commit: () => this.commitManagerResults(manager, totalFiles) }
+		const missingMedia = typeof manager.findMissingMedia === 'function' ? manager.findMissingMedia() : []
+		summary.issues = [
+			...manager.ownFiles.flatMap((owned) => owned.parseIssues),
+			...summary.issues,
+			...missingMedia,
+			...media.issues
+		]
+		if (media.resent.length > 0) {
+			summary.resentMedia = media.resent
+		}
+		return {
+			status: 'ready',
+			summary,
+			commit: async () => {
+				if (wholeVault) {
+					if (typeof manager.pruneDeletedMedia === 'function') {
+						manager.pruneDeletedMedia()
+					}
+					if (typeof manager.refreshChangedMedia === 'function') {
+						await manager.refreshChangedMedia()
+					}
+				}
+				if (manager.ownFiles.length === 0) {
+					return await this.commitMediaOnly(manager, totalFiles)
+				}
+				return await this.commitManagerResults(manager, totalFiles)
+			}
+		}
+	}
+
+	/** Probe updateNoteModel support only when note-type conversion is enabled. */
+	private async supportsModelConversion(manager: FileManager): Promise<boolean> {
+		if (!manager.data.allow_note_type_changes) {
+			return false
+		}
+		const supported = await AnkiConnect.detectSupportedActions(['updateNoteModel'])
+		return supported.has('updateNoteModel')
 	}
 
 	/**
@@ -425,27 +477,33 @@ export class ScanOrchestrator {
 			return
 		}
 		const commit = preview.commit
-		await new Promise<void>((resolve) => {
-			openModal(preview.summary, {
-				onConfirm: () => {
-					void commit().then(
-						() => {
-							this.scanInProgress = false
-							resolve()
-						},
-						(error: unknown) => {
-							console.error('[Obsidian_to_Anki] sync failed after confirm:', error)
-							this.env.notices.notify('Sync failed. Check console for details.')
-							this.scanInProgress = false
-							resolve()
-						}
-					)
-				},
-				onCancel: () => {
-					this.scanInProgress = false
-					resolve()
-				}
-			})
+		await new Promise<void>((resolve, reject) => {
+			try {
+				openModal(preview.summary, {
+					onConfirm: () => {
+						void commit().then(
+							(report) => {
+								this.latestReport = report
+								this.scanInProgress = false
+								resolve()
+							},
+							(error: unknown) => {
+								console.error('[Obsidian_to_Anki] sync failed after confirm:', error)
+								this.env.notices.notify('Sync failed. Check console for details.')
+								this.scanInProgress = false
+								resolve()
+							}
+						)
+					},
+					onCancel: () => {
+						this.scanInProgress = false
+						resolve()
+					}
+				})
+			} catch (error) {
+				this.scanInProgress = false
+				reject(error)
+			}
 		})
 	}
 
@@ -454,7 +512,8 @@ export class ScanOrchestrator {
 	 * Reads only, so it does not take the scan guard. Anki is optional.
 	 */
 	async validate(target?: { file?: TFile; inline?: { path: string; text: string } }): Promise<ValidationReport> {
-		const { manager } = await this.prepareManager(target?.file)
+		// Inline validation checks only the supplied snippet: skip full vault discovery and multimatch.
+		const { manager } = await this.prepareManager(target?.inline ? [] : target?.file)
 		const inputs = target?.inline
 			? [
 					{
@@ -531,11 +590,17 @@ export class ScanOrchestrator {
 			manager = this.env.createManager(this.env.app, data, [file], state.fileHashes, state.addedMedia)
 		} else if (scanDirs && scanDirs.length > 0) {
 			const markdownFiles: TFile[] = []
+			const seenPaths = new Set<string>()
 			for (const dirPath of scanDirs) {
 				const scanDir = this.env.app.vault.getAbstractFileByPath(dirPath)
 				if (scanDir instanceof TFolder) {
 					console.info('Using custom scan directory: ' + scanDir.path)
-					markdownFiles.push(...markdownFilesIn(scanDir))
+					for (const candidate of markdownFilesIn(scanDir)) {
+						if (!seenPaths.has(candidate.path)) {
+							seenPaths.add(candidate.path)
+							markdownFiles.push(candidate)
+						}
+					}
 				} else {
 					notices.notify('Error: incorrect path for scan directory ' + dirPath)
 				}
@@ -564,8 +629,8 @@ export class ScanOrchestrator {
 		const issues = manager.scanIssues
 		// What really happened: planned adds and deletes minus the rejected ones,
 		// and only the notes whose content actually differed from Anki.
-		const failedAdds = issues.filter((i) => i.kind === 'add-note').length
-		const added = manager.ownFiles.reduce((n, f) => n + f.all_notes_to_add.length, 0) - failedAdds
+		const failedAdds = Math.max(manager.failedAddCount ?? 0, issues.filter((i) => i.kind === 'add-note').length)
+		const added = Math.max(0, manager.ownFiles.reduce((n, f) => n + f.all_notes_to_add.length, 0) - failedAdds)
 		const updated = manager.updatedNoteCount()
 		// Explicit DELETE lines plus notes whose block vanished from Markdown.
 		const deleted =
@@ -603,15 +668,21 @@ export class ScanOrchestrator {
 		media: MediaPlan = NO_MEDIA_PLAN,
 		includeDiff = false
 	): Promise<ScanReport> {
+		const supportsUpdateNoteModel = await this.supportsModelConversion(manager)
 		const summary = await collectDryRunState(manager.ownFiles, {
 			hasNoteTypeChanges: manager.data.allow_note_type_changes,
+			supportsUpdateNoteModel,
 			orphanNoteIds: manager.orphanNoteIds,
 			orphanFileById: manager.orphanFileById(),
 			includeDiff
 		})
 		summary.filesTotal = totalFiles
 		// The full comparison covers what the plan reports, and names the note files.
-		const mediaIssues = everyFile ? await manager.findMediaDifferences(media.paths) : media.issues
+		const missingMedia =
+			!everyFile && typeof manager.findMissingMedia === 'function' ? manager.findMissingMedia() : []
+		const mediaIssues = everyFile
+			? await manager.findMediaDifferences(media.paths)
+			: [...missingMedia, ...media.issues]
 		this.emitDryRunPreview(summary)
 		return {
 			...emptyReport('completed', true),

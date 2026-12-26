@@ -55,6 +55,8 @@ export interface DryRunSummary {
 	changes: DryRunChange[]
 	/** Notes the sync would leave alone and report, because their type differs. */
 	issues: ScanIssue[]
+	/** Changed media files a confirmed preview sync would resend. */
+	resentMedia?: string[]
 }
 
 /** Cards the preview would touch in one deck (Anki `type === 0` counts as new). */
@@ -126,6 +128,8 @@ export async function collectDryRunState(
 	files: AllFile[],
 	options: {
 		hasNoteTypeChanges: boolean
+		/** Whether AnkiConnect supports updateNoteModel (defaults to true for direct unit tests). */
+		supportsUpdateNoteModel?: boolean
 		orphanNoteIds: number[]
 		orphanFileById?: Map<number, string>
 		/** Add the before and after text to each update. */
@@ -137,37 +141,45 @@ export async function collectDryRunState(
 	let wouldAdd = 0
 	let wouldUpdate = 0
 	let wouldConvert = 0
-	const { hasNoteTypeChanges, orphanNoteIds, orphanFileById, includeDiff = false } = options
+	const {
+		hasNoteTypeChanges,
+		supportsUpdateNoteModel = true,
+		orphanNoteIds,
+		orphanFileById,
+		includeDiff = false
+	} = options
 
-	const editIds: number[] = []
+	const editIdSet = new Set<number>()
 	for (const file of files) {
 		for (const parsed of file.notes_to_edit) {
 			if (parsed.identifier != null) {
-				editIds.push(parsed.identifier)
+				editIdSet.add(parsed.identifier)
 			}
 		}
 	}
+	const editIds = [...editIdSet]
 	const noteInfos = editIds.length ? await fetchNotesInfo(editIds) : []
 	const infoById = new Map<number, AnkiNoteInfo>()
 	for (const info of noteInfos) {
-		if (info) {
+		if (info && typeof info.noteId === 'number') {
 			infoById.set(info.noteId, info)
 		}
 	}
 
-	const cardIds = noteInfos.flatMap((info) => info?.cards ?? [])
+	const cardIds = noteInfos.flatMap((info) => (Array.isArray(info?.cards) ? info.cards : []))
 	const uniqueCardIds = [...new Set(cardIds)]
 	const cardInfos = uniqueCardIds.length ? await fetchCardsInfo(uniqueCardIds) : []
 	const deckByCardId = new Map<number, string>()
 	const cardInfoById = new Map<number, AnkiCardInfo>()
 	for (const card of cardInfos) {
-		if (card) {
+		if (card && typeof card.cardId === 'number') {
 			deckByCardId.set(card.cardId, card.deckName)
 			cardInfoById.set(card.cardId, card)
 		}
 	}
 
 	const updatedNoteIds = new Set<number>()
+	const convertedNoteIds = new Set<number>()
 	const explicitDeletes: DryRunChange[] = []
 
 	for (const file of files) {
@@ -197,14 +209,26 @@ export async function collectDryRunState(
 				continue
 			}
 			if (isModelMismatch(parsed.note, anki)) {
-				if (hasNoteTypeChanges) {
-					wouldConvert += 1
+				if (hasNoteTypeChanges && supportsUpdateNoteModel) {
+					if (!convertedNoteIds.has(parsed.identifier)) {
+						convertedNoteIds.add(parsed.identifier)
+						wouldConvert += 1
+					}
 					changes.push({
 						kind: 'convert',
 						file: file.path,
 						noteId: parsed.identifier,
 						fromModel: anki.modelName,
 						toModel: parsed.note.modelName
+					})
+				} else if (hasNoteTypeChanges) {
+					const line = file.editedNoteLine(parsed.identifier)
+					issues.push({
+						file: file.path,
+						kind: 'note-type-mismatch',
+						noteId: parsed.identifier,
+						...(line === undefined ? {} : { line }),
+						error: `Note is "${parsed.note.modelName}" in Markdown but "${anki.modelName}" in Anki, and this AnkiConnect cannot convert it.`
 					})
 				} else {
 					issues.push(noteTypeMismatch(file, parsed.identifier, parsed.note.modelName, anki.modelName))

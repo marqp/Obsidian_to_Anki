@@ -54,6 +54,9 @@ async function harness(
 		async read(file: TFile) {
 			return contents.get(file.path) ?? ''
 		},
+		async readBinary() {
+			return new ArrayBuffer(0)
+		},
 		markdownFiles() {
 			return [...contents.keys()].map((path) => ({ path }) as TFile)
 		},
@@ -235,7 +238,7 @@ describe('requests_1: new notes in chunks', () => {
 		expect(idCount(h.contents.get('b.md'))).toBe(200)
 	})
 
-	it('keeps an edit made while the IDs were written, reports it once and writes nothing more', async () => {
+	it('keeps an edit made while the IDs were written, rolls back created notes, and retries the file', async () => {
 		// The DELETE line gives the final pass something to remove, so it would try to write again.
 		const a = 'DELETE\nID: 5\n\n' + notes(100, 'a')
 		const h = await harness({ 'a.md': a, 'b.md': notes(60, 'b') }, { editDuringWrite: 'a.md' })
@@ -247,13 +250,130 @@ describe('requests_1: new notes in chunks', () => {
 		// Only the DELETE line's ID: none of the new notes got one.
 		expect(idCount(h.contents.get('a.md'))).toBe(1)
 		expect(h.events.filter((event) => event === 'write a.md')).toHaveLength(1)
+		expect(h.invoke).toHaveBeenCalledWith(
+			'deleteNotes',
+			expect.objectContaining({ notes: expect.arrayContaining([1000, 1099]) })
+		)
 		expect(h.manager.scanIssues).toEqual([
 			{
 				file: 'a.md',
 				kind: 'file-changed',
-				error: 'File was edited during the sync; note IDs were not written. Re-scan may create duplicate cards.'
+				error: 'File was edited during the sync; note IDs were not written and newly created notes were rolled back.'
 			}
 		])
+		// Conflicted file stays out of hashes so the next scan picks up the user's edit.
+		expect(h.manager.getHashes()['a.md']).toBeUndefined()
+		expect(h.manager.getHashes()['b.md']).toBeDefined()
 		expect(idCount(h.contents.get('b.md'))).toBe(60)
+	})
+
+	it('does not double-stamp chunked IDs if the main batch addedIds entry fails', async () => {
+		const h = await harness({ 'a.md': notes(100, 'a'), 'b.md': notes(60, 'b') })
+		const baseInvoke = h.invoke.getMockImplementation() as
+			((action: string, params?: Record<string, unknown>) => Promise<unknown>) | undefined
+		h.invoke.mockImplementation(async (action: string, params: Record<string, unknown> = {}) => {
+			const res = await baseInvoke?.(action, params)
+			if (action === 'multi' && Array.isArray(params['actions']) && params['actions'].length === 7) {
+				const arr = res as Array<{ error: string | null; result: unknown }>
+				arr[1] = { error: 'batch failed', result: null }
+				return arr
+			}
+			return res
+		})
+		vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+		await h.manager.requests_1()
+
+		// IDs must appear exactly once per note, never duplicated at stale offsets.
+		expect(idCount(h.contents.get('a.md'))).toBe(100)
+		expect(idCount(h.contents.get('b.md'))).toBe(60)
+	})
+
+	it('chunks oversized updates (>150), deletes (>150), and media uploads (>50) outside the main multi', async () => {
+		const updateIds = Array.from({ length: 160 }, (_v, i) => 2000 + i)
+		const deleteIds = Array.from({ length: 160 }, (_v, i) => 5000 + i)
+		const mediaNames = Array.from({ length: 55 }, (_v, i) => `img_${i}.png`)
+		const content =
+			updateIds.map((id) => `START\nBasic\nFront: Q${id}\nBack: A\n<!--ID: ${id}-->\nEND`).join('\n\n') +
+			'\n\n' +
+			deleteIds.map((id) => `DELETE\n<!--ID: ${id}-->`).join('\n')
+		const vault: VaultPort = {
+			read: async () => content,
+			readBinary: async () => new Uint8Array([1, 2, 3]).buffer,
+			markdownFiles: () => [{ path: 'big.md', stat: { mtime: 1, size: content.length } } as unknown as TFile],
+			process: async (_f, fn) => fn(content),
+			getCache: () => ({}) as never,
+			getFirstLinkpathDest: (link) => ({ path: link, stat: { mtime: 1, size: 3 } }) as unknown as TFile,
+			getFullPath: (p) => '/abs/' + p
+		}
+		const data = createParsedSettings({ EXISTING_IDS: new Set([...updateIds, ...deleteIds]) })
+		const manager = new FileManager(
+			{} as never,
+			data,
+			[{ path: 'big.md', stat: { mtime: 1, size: content.length } } as unknown as TFile],
+			{},
+			[],
+			{ vault }
+		)
+		await manager.initialiseFiles()
+		for (const name of mediaNames) {
+			manager.ownFiles[0].formatter.detectedMedia.add(name)
+		}
+
+		const updateChunks: number[] = []
+		const deleteChunks: number[] = []
+		const mediaChunks: number[] = []
+		const invoke = vi.fn(async (action: string, params: Record<string, unknown> = {}) => {
+			if (action === 'apiReflect') {
+				return { scopes: ['actions'], actions: ['updateNote'] }
+			}
+			if (action === 'notesInfo') {
+				return (params['notes'] as number[]).map((noteId) => ({
+					noteId,
+					modelName: 'Basic',
+					tags: [],
+					cards: [],
+					fields: { Front: { value: 'old' }, Back: { value: 'A' } }
+				}))
+			}
+			if (action === 'getMediaFilesNames') {
+				return []
+			}
+			if (action === 'deleteNotes') {
+				deleteChunks.push((params['notes'] as number[]).length)
+				return null
+			}
+			if (action === 'multi') {
+				const actions = params['actions'] as Request[]
+				if (actions.length === 7) {
+					return [
+						{ error: null, result: [] },
+						{ error: null, result: [{ error: null, result: [] }] },
+						{ error: null, result: [{ error: null, result: [] }] },
+						{ error: null, result: [] },
+						{ error: null, result: [] },
+						{ error: null, result: [] },
+						{ error: null, result: [] }
+					]
+				}
+				if (actions[0]?.action === 'updateNote') {
+					updateChunks.push(actions.length)
+					return actions.map(() => ({ result: null, error: null }))
+				}
+				if (actions[0]?.action === 'storeMediaFile') {
+					mediaChunks.push(actions.length)
+					return actions.map(() => ({ result: 'ok', error: null }))
+				}
+			}
+			return []
+		})
+		AnkiConnect.setTransport({ invoke })
+
+		await manager.requests_1()
+
+		expect(updateChunks).toEqual([150, 10])
+		expect(deleteChunks).toEqual([150, 10])
+		expect(mediaChunks).toEqual([50, 5])
+		expect(manager.scanIssues).toEqual([])
 	})
 })

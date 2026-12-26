@@ -22,3 +22,28 @@ export function hashBytes(bytes: ArrayBuffer | Uint8Array): string {
 	const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
 	return createHash('sha256').update(view).digest('hex')
 }
+
+/**
+ * Drop Media Records and Added Media entries whose vault files no longer exist
+ * (ADR 0002). Returns whether anything was removed.
+ */
+export function pruneMediaState(
+	addedMedia: Set<string>,
+	records: MediaRecords,
+	exists: (link: string, record?: MediaRecord) => boolean
+): boolean {
+	let changed = false
+	for (const link of Object.keys(records)) {
+		if (!exists(link, records[link])) {
+			delete records[link]
+			changed = true
+		}
+	}
+	for (const link of Array.from(addedMedia)) {
+		if (!exists(link, records[link])) {
+			addedMedia.delete(link)
+			changed = true
+		}
+	}
+	return changed
+}

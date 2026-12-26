@@ -19,12 +19,14 @@ export function createProgressNotice(): ScanProgressHandle {
 	let notice: Notice | undefined
 	let label: HTMLElement | undefined
 	let cancelled = false
+	let closed = false
 
 	const show = (): HTMLElement => {
 		const text = document.createElement('span')
 		const button = document.createElement('button')
 		button.textContent = 'Cancel'
-		button.addEventListener('click', () => {
+		button.addEventListener('click', (event?: { stopPropagation?: () => void }) => {
+			event?.stopPropagation?.()
 			cancelled = true
 			button.disabled = true
 			button.textContent = 'Cancelling...'
@@ -40,7 +42,7 @@ export function createProgressNotice(): ScanProgressHandle {
 		control: {
 			isCancelled: () => cancelled,
 			onProgress: ({ done, total, phase }) => {
-				if (total < MIN_FILES_FOR_NOTICE) {
+				if (closed || total < MIN_FILES_FOR_NOTICE) {
 					return
 				}
 				const text = label ?? show()
@@ -48,6 +50,7 @@ export function createProgressNotice(): ScanProgressHandle {
 			}
 		},
 		close: () => {
+			closed = true
 			notice?.hide()
 			notice = undefined
 			label = undefined

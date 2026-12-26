@@ -93,7 +93,7 @@ export function createManager(options: ManagerOptions) {
 	const noteInfo = {
 		noteId: 55,
 		modelName: options.ankiModelName ?? 'Cloze',
-		tags: ['noteTag'],
+		tags: ['noteTag', ...(options.ankiStatusTags ?? [])],
 		fields: {},
 		cards: [777]
 	}
@@ -109,6 +109,12 @@ export function createManager(options: ManagerOptions) {
 	const invokeMock = vi.fn(async (action: string, params?: Record<string, unknown>) => {
 		if (action === 'apiReflect') {
 			return { scopes: ['actions'], actions: options.supportedActions }
+		}
+		if (action === 'notesInfo') {
+			return [noteInfo]
+		}
+		if (action === 'cardsInfo') {
+			return [{ cardId: 777, deckName: 'Default' }]
 		}
 		if (action === 'findNotes') {
 			const tag = String(params?.['query']).replace('tag:', '')
@@ -135,5 +141,6 @@ export function mainMultiActions(invokeMock: ReturnType<typeof vi.fn>): AnkiConn
 }
 
 export function requests2Payload(invokeMock: ReturnType<typeof vi.fn>): string {
-	return JSON.stringify(multiCalls(invokeMock)[1][1])
+	const second = multiCalls(invokeMock)[1]
+	return second ? JSON.stringify(second[1]) : ''
 }

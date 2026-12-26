@@ -48,7 +48,8 @@ function mixedSummary(): DryRunSummary {
 			{ kind: 'add', file: 'b.md', deck: 'Default', modelName: 'Basic' },
 			{ kind: 'update', file: 'a.md', noteId: 5, deck: 'Default', modelName: 'Basic', fields: ['Front'] },
 			{ kind: 'delete', file: 'gone.md', noteId: 7 }
-		]
+		],
+		issues: []
 	}
 }
 
@@ -64,7 +65,8 @@ function zeroingSummary(): DryRunSummary {
 		changes: [
 			{ kind: 'delete', file: 'a.md', noteId: 1 },
 			{ kind: 'delete', file: 'a.md', noteId: 2 }
-		]
+		],
+		issues: []
 	}
 }
 
@@ -126,5 +128,62 @@ describe('DryRunModal', () => {
 		expect(texts(modal.contentEl, 'h2')).toEqual(['Delete every Anki card? (2)'])
 		expect(buttons(modal.contentEl).map((b) => b.text)).toEqual(['Cancel', 'Delete all 2 cards'])
 		expect(texts(modal.contentEl, 'p').join(' ')).toContain('without adding')
+	})
+
+	it('renders summary.issues and resentMedia before confirmation', () => {
+		const summary: DryRunSummary = {
+			...mixedSummary(),
+			resentMedia: ['heart.png'],
+			issues: [
+				{
+					file: 'a.md',
+					line: 12,
+					kind: 'occlusion-masks-replaced',
+					error: 'Masks adjusted in Anki will be replaced.'
+				}
+			]
+		}
+		const modal = new DryRunModal(new App(), summary, { onConfirm: vi.fn(), onCancel: vi.fn() })
+		modal.open()
+
+		expect(texts(modal.contentEl, 'p').join(' ')).toContain('heart.png')
+		expect(texts(modal.contentEl, 'li').join(' ')).toContain('[occlusion-masks-replaced] a.md:12:')
+	})
+
+	it('lazily populates details groups and caps massive lists for large diffs (>50 changes)', () => {
+		const changes: DryRunSummary['changes'] = Array.from({ length: 210 }, (_v, idx) => ({
+			kind: 'add' as const,
+			file: 'big.md',
+			deck: 'Default',
+			modelName: 'Basic',
+			line: idx + 1
+		}))
+		const summary: DryRunSummary = {
+			filesChanged: 1,
+			filesTotal: 1,
+			wouldAdd: 210,
+			wouldUpdate: 0,
+			wouldDelete: 0,
+			wouldConvert: 0,
+			decks: [],
+			changes,
+			issues: []
+		}
+		const modal = new DryRunModal(new App(), summary, { onConfirm: vi.fn(), onCancel: vi.fn() })
+		modal.open()
+
+		// Before opening <details>, no <li> items are created yet.
+		expect(texts(modal.contentEl, 'li')).toEqual([])
+
+		const details = allNodes(modal.contentEl).find((n) => n.tag === 'details') as Record<string, unknown>
+		details['open'] = true
+		;(details['dispatchEvent'] as (e: string) => void)('toggle')
+
+		// First 200 rendered + "Show remaining 10 item(s)" button.
+		expect(texts(modal.contentEl, 'li')).toHaveLength(200)
+		const showMore = buttons(modal.contentEl).find((b) => b.text.includes('Show remaining 10'))
+		expect(showMore).toBeDefined()
+		showMore?.click()
+		expect(texts(modal.contentEl, 'li')).toHaveLength(210)
 	})
 })

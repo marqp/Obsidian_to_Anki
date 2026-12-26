@@ -3,8 +3,14 @@ import { ParsedSettings, FileData } from './interfaces/settings-interface'
 import { AnkiConnectNoteAndID } from './interfaces/note-interface'
 import { App, TFile, TFolder, TAbstractFile, CachedMetadata, FileSystemAdapter } from 'obsidian'
 import { obsidianNoticePort, type NoticePort } from './notices'
-import { AllFile } from './file'
-import { clozeCardsEmptied, isContentMismatch, noteTypeMismatch, occlusionMasksReplaced } from './dry-run'
+import { AllFile, extractLiveNoteIds } from './file'
+import {
+	clozeCardsEmptied,
+	isContentMismatch,
+	noteTypeMismatch,
+	occlusionMasksReplaced,
+	type AnkiNoteInfo
+} from './dry-run'
 import { ANKI_STATUS_TAGS } from './requests'
 import type { ValidationInput } from './validate'
 import * as AnkiConnect from './anki'
@@ -13,6 +19,7 @@ import multimatch from 'multimatch'
 import {
 	createFileData,
 	findOrphanedNoteIds,
+	getStoredHash,
 	isFileUnchanged,
 	isStatUnchanged,
 	mapConcurrent,
@@ -20,7 +27,7 @@ import {
 	FRAME_BUDGET_MS,
 	createYielder
 } from './scan-optimizations'
-import { hashBytes, MEDIA_CHECKS_PER_SCAN, type MediaRecords } from './media-records'
+import { hashBytes, MEDIA_CHECKS_PER_SCAN, pruneMediaState, type MediaRecords } from './media-records'
 import {
 	compareFailedIssue,
 	compareMedia,
@@ -117,6 +124,7 @@ export interface ScanIssue {
 		| 'media'
 		| 'media-missing'
 		| 'media-differs'
+		| 'media-collision'
 		| 'file-changed'
 		| 'update-note'
 		| 'delete-note'
@@ -132,6 +140,7 @@ export interface ScanIssue {
 		| 'unknown-note-type'
 		| 'stale-note-id'
 		| 'duplicate-note-id'
+		| 'invalid-custom-regexp'
 	/** The AnkiConnect error message (never the full payload). */
 	error: string
 	/** 1-based line of the note, when the problem belongs to one block. */
@@ -149,6 +158,8 @@ export interface ScanIssue {
  */
 export interface VaultPort {
 	read(file: TFile): Promise<string>
+	/** Optional cached read (Obsidian Vault.cachedRead); falls back to read() when absent. */
+	cachedRead?(file: TFile): Promise<string>
 	readBinary(file: TFile): Promise<ArrayBuffer>
 	/** Every Markdown file in the vault, including those outside the scan. */
 	markdownFiles(): TFile[]
@@ -158,6 +169,8 @@ export interface VaultPort {
 	getFirstLinkpathDest(linkpath: string, sourcePath: string): TFile | null
 	/** Absolute filesystem path for a vault file (desktop adapter only). */
 	getFullPath(path: string): string
+	/** Optional existence check for pruning deleted File Records before orphan detection. */
+	pathExists?(path: string): boolean
 }
 
 /** Notice surface used by the scan; injectable so tests never touch the UI. */
@@ -166,12 +179,18 @@ export interface VaultPort {
 function vaultPortFromApp(app: App): VaultPort {
 	return {
 		read: (file) => app.vault.read(file),
+		...(typeof app?.vault?.cachedRead === 'function'
+			? { cachedRead: (file: TFile) => app.vault.cachedRead(file) }
+			: {}),
 		readBinary: (file) => app.vault.readBinary(file),
 		markdownFiles: () => app.vault.getMarkdownFiles(),
 		process: (file, fn) => app.vault.process(file, fn),
 		getCache: (path) => app.metadataCache.getCache(path) ?? {},
 		getFirstLinkpathDest: (linkpath, sourcePath) => app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath),
-		getFullPath: (path) => (app.vault.adapter as FileSystemAdapter).getFullPath(path)
+		getFullPath: (path) => (app.vault.adapter as FileSystemAdapter).getFullPath(path),
+		...(typeof app?.vault?.getAbstractFileByPath === 'function'
+			? { pathExists: (path: string) => app.vault.getAbstractFileByPath(path) !== null }
+			: {})
 	}
 }
 
@@ -197,6 +216,7 @@ const RETRYABLE_ISSUES: ReadonlySet<ScanIssue['kind']> = new Set<ScanIssue['kind
 	'notes-info',
 	'note-info-file',
 	'media',
+	'file-changed',
 	'update-note',
 	'delete-note',
 	'change-deck',
@@ -213,6 +233,11 @@ const RETRYABLE_ISSUES: ReadonlySet<ScanIssue['kind']> = new Set<ScanIssue['kind
  * request's IDs to the files before it sends the next one.
  */
 const ADD_CHUNK_NOTES = 150
+const UPDATE_CHUNK_NOTES = 150
+const DELETE_CHUNK_NOTES = 150
+const MEDIA_CHUNK_FILES = 50
+const READ_BATCH_SIZE = 32
+const MEDIA_COMPARE_CONCURRENCY = 5
 
 /** One createDeck per deck the new notes of `files` go to. */
 function createDecksFor(files: AllFile[]): AnkiConnect.AnkiConnectRequest {
@@ -332,11 +357,28 @@ export class FileManager {
 	private useUpdateNoteModel = false
 	private modelChangeActions: AnkiConnect.AnkiConnectRequest[] = []
 	private modelChangeTargets: ActionTarget[] = []
+	/** Notes whose model differs from Anki (skipped from updateNote/updateNoteTags — ADR 0001). */
+	private skippedUpdateIds = new Set<number>()
+	/** Card current decks from preflight cardsInfo (for deck-only updatedNoteCount parity). */
+	private preflightDeckByCard = new Map<number, string>()
 	/** Notes that differed from Anki when this scan read them. */
 	private changedNoteIds = new Set<number>()
 	private failedUpdateIds = new Set<number>()
 	/** Files edited while their IDs were being written: nothing more is written to them. */
 	private unsavedFiles = new Set<AllFile>()
+	/** Stat captured when each file was read, so concurrent edits during network I/O are never masked. */
+	private readStats = new Map<string, { mtime: number; size: number }>()
+	/** Updated { hash, mtime, size, noteIds } for stat-missed files whose MD5 matched (avoids repeat reads). */
+	private refreshedStats: FileHashes = {}
+	/** Deferred chunked batches when updates/deletes/media exceed single-multi thresholds. */
+	private deferredUpdates: Array<{ file: AllFile; noteId?: number; request: AnkiConnect.AnkiConnectRequest }> = []
+	private deferredDeletes: Array<{ file?: AllFile; noteIds: number[] }> = []
+	private deferredMediaRequests: AnkiConnect.AnkiConnectRequest[] = []
+	private deferredUndeletedFiles = new Set<string>()
+	/** Why Anki stopped answering during the deferred chunks: the rest is not sent, only reported. */
+	private deferredFailure: string | undefined
+	/** Notes this scan tried to add but failed (per-note, per-file, or batch-level). */
+	failedAddCount = 0
 	/** Notes this scan meant to delete but Anki refused. */
 	failedDeleteCount = 0
 	/** Notes whose type this scan really converted. */
@@ -346,8 +388,16 @@ export class FileManager {
 	/**
 	 * (file, link) pairs in upload order, aligned positionally with the
 	 * media sub-batch results so per-item failures attribute correctly.
+	 * Captures pre-upload hash & stat to avoid TOCTOU after the batch completes.
 	 */
-	private mediaUploads: Array<{ file: string; link: string; dataFile: TFile }> = []
+	private mediaUploads: Array<{
+		file: string
+		link: string
+		dataFile: TFile
+		preHash?: string
+		mtime?: number
+		size?: number
+	}> = []
 	/** Media records to commit; the orchestrator seeds them from data.json. */
 	mediaRecords: MediaRecords = {}
 	/** Whether mediaRecords differs from what was seeded. */
@@ -392,13 +442,11 @@ export class FileManager {
 
 	/** Every file a scan would look at, whether or not it changed. */
 	async validationInputs(): Promise<ValidationInput[]> {
-		const inputs: ValidationInput[] = []
-		const yieldIfDue = this.yielder()
-		for (const file of this.findFilesThatAreNotIgnored(this.files, this.data)) {
-			inputs.push({ path: file.path, text: await this.vault.read(file), data: this.dataToFileData(file) })
-			await yieldIfDue()
-		}
-		return inputs
+		return await mapConcurrent(this.files, 8, async (file) => ({
+			path: file.path,
+			text: this.vault.cachedRead ? await this.vault.cachedRead(file) : await this.vault.read(file),
+			data: this.dataToFileData(file)
+		}))
 	}
 
 	findFilesThatAreNotIgnored(files: TFile[], data: ParsedSettings): TFile[] {
@@ -468,6 +516,10 @@ export class FileManager {
 		return (link) => this.vault.getFirstLinkpathDest(link, path) !== null
 	}
 
+	hasRefreshedStats(): boolean {
+		return Object.keys(this.refreshedStats).length > 0
+	}
+
 	async initialiseFiles(control: ScanControl = {}) {
 		const files_changed: Array<AllFile> = []
 		const obfiles_changed: TFile[] = []
@@ -484,45 +536,83 @@ export class FileManager {
 		}
 		control.onProgress?.({ done: 0, total: candidateFiles.length, phase: 'discover' })
 
-		// Pass 2: Read candidate files with bounded concurrency (8 workers)
-		const readResults = await mapConcurrent(candidateFiles, 8, async (obFile) => {
-			const content = await this.vault.read(obFile)
-			return { obFile, content }
-		})
-		this.throwIfCancelled(control)
-
-		// Pass 3: Verify content hash and scan changed/new files
+		// Pass 2 & 3 (streamed in bounded batches so unchanged file contents are eligible for GC immediately).
+		this.readStats = new Map()
+		this.refreshedStats = {}
 		const yieldIfDue = this.yielder()
-		for (let index = 0; index < readResults.length; index++) {
-			const { obFile, content } = readResults[index]
+		let processed = 0
+		for (let start = 0; start < candidateFiles.length; start += READ_BATCH_SIZE) {
+			const batch = candidateFiles.slice(start, start + READ_BATCH_SIZE)
+			const readResults = await mapConcurrent(batch, 8, async (obFile) => {
+				const stat = obFile.stat ? { mtime: obFile.stat.mtime, size: obFile.stat.size } : undefined
+				const content = await this.vault.read(obFile)
+				return { obFile, stat, content }
+			})
+			this.throwIfCancelled(control)
 
-			if (control.everyFile || !isFileUnchanged(obFile.path, content, this.file_hashes)) {
-				await this.ensureExistingIds()
-				const cache: CachedMetadata = this.vault.getCache(obFile.path)
-				const file = new AllFile(
-					content,
-					obFile.path,
-					this.data.add_file_link ? this.getUrl(obFile) : '',
-					this.dataToFileData(obFile),
-					cache
-				)
+			for (const { obFile, stat, content } of readResults) {
+				processed += 1
+				if (control.everyFile || !isFileUnchanged(obFile.path, content, this.file_hashes)) {
+					if (stat) {
+						this.readStats.set(obFile.path, stat)
+					}
+					if (content.includes('ID: ')) {
+						await this.ensureExistingIds()
+					}
+					const cache: CachedMetadata = this.vault.getCache(obFile.path)
+					const file = new AllFile(
+						content,
+						obFile.path,
+						this.data.add_file_link ? this.getUrl(obFile) : '',
+						this.dataToFileData(obFile),
+						cache
+					)
 
-				console.info('Scanning ', file.path, "as it's changed or new.")
-				file.scanFile()
-				files_changed.push(file)
-				obfiles_changed.push(obFile)
-			}
+					console.info('Scanning ', file.path, "as it's changed or new.")
+					file.scanFile()
+					files_changed.push(file)
+					obfiles_changed.push(obFile)
+				} else if (stat) {
+					// Stat changed (e.g. git checkout / sync touched mtime) but MD5 matched:
+					// refresh { mtime, size } so subsequent scans hit the O(1) stat fast-path.
+					const existing = this.file_hashes[obFile.path]
+					const storedHash = getStoredHash(existing)
+					if (storedHash !== undefined) {
+						this.refreshedStats[obFile.path] = {
+							hash: storedHash,
+							mtime: stat.mtime,
+							size: stat.size,
+							...(typeof existing === 'object' && Array.isArray(existing.noteIds)
+								? { noteIds: existing.noteIds }
+								: {})
+						}
+					}
+				}
 
-			// Progress and cancellation go with each pause, and with the last file.
-			if ((await yieldIfDue()) || index + 1 === readResults.length) {
-				control.onProgress?.({ done: index + 1, total: readResults.length, phase: 'scan' })
-				this.throwIfCancelled(control)
+				// Progress and cancellation go with each pause, and with the last file.
+				if ((await yieldIfDue()) || processed === candidateFiles.length) {
+					control.onProgress?.({ done: processed, total: candidateFiles.length, phase: 'scan' })
+					this.throwIfCancelled(control)
+				}
 			}
 		}
 
 		this.ownFiles = files_changed
 		this.files = obfiles_changed
-		this.orphanNoteIds = await this.withoutIdsElsewhere(this.computeOrphanNoteIds(files_changed), files_changed)
+		if (
+			this.data.delete_removed_notes &&
+			files_changed.some((file) => {
+				const entry = this.file_hashes[file.path]
+				return typeof entry === 'object' && Array.isArray(entry.noteIds) && entry.noteIds.length > 0
+			})
+		) {
+			await this.ensureExistingIds()
+		}
+		this.orphanNoteIds = await this.withoutIdsElsewhere(
+			this.computeOrphanNoteIds(files_changed),
+			files_changed,
+			control
+		)
 		this.throwIfCancelled(control)
 		if (this.orphanNoteIds.length > 0) {
 			console.info(`Notes removed from Markdown will be deleted from Anki: ${this.orphanNoteIds.join(', ')}`)
@@ -540,7 +630,11 @@ export class FileManager {
 	 * that record was written, so its stored IDs, which computeOrphanNoteIds
 	 * already counted, are its IDs: only the other files are read.
 	 */
-	private async withoutIdsElsewhere(orphanIds: number[], scanned: AllFile[]): Promise<number[]> {
+	private async withoutIdsElsewhere(
+		orphanIds: number[],
+		scanned: AllFile[],
+		control: ScanControl = {}
+	): Promise<number[]> {
 		if (orphanIds.length === 0) {
 			return orphanIds
 		}
@@ -551,19 +645,23 @@ export class FileManager {
 			return !scannedPaths.has(obFile.path) && !recordHolds
 		})
 		const found = new Set<number>()
-		await mapConcurrent(toRead, 8, async (obFile) => {
-			const content = await this.vault.read(obFile)
-			const file = new AllFile(
-				content,
-				obFile.path,
-				'',
-				createFileData(this.data, '', []),
-				this.vault.getCache(obFile.path)
-			)
-			for (const id of file.getNoteIdsInFile()) {
-				found.add(id)
-			}
-		})
+		const yieldIfDue = this.yielder()
+		for (let start = 0; start < toRead.length; start += READ_BATCH_SIZE) {
+			const batch = toRead.slice(start, start + READ_BATCH_SIZE)
+			await mapConcurrent(batch, 8, async (obFile) => {
+				const content = this.vault.cachedRead
+					? await this.vault.cachedRead(obFile)
+					: await this.vault.read(obFile)
+				for (const id of extractLiveNoteIds(content, this.data.EMPTY_REGEXP, [
+					this.data.NOTE_REGEXP,
+					this.data.INLINE_REGEXP
+				])) {
+					found.add(id)
+				}
+			})
+			await yieldIfDue()
+			this.throwIfCancelled(control)
+		}
 		return orphanIds.filter((id) => !found.has(id))
 	}
 
@@ -594,12 +692,16 @@ export class FileManager {
 	 */
 	orphanFileById(): Map<number, string> {
 		const fileById = new Map<number, string>()
+		const orphanSet = new Set(this.orphanNoteIds)
+		if (orphanSet.size === 0) {
+			return fileById
+		}
 		for (const [path, entry] of Object.entries(this.file_hashes)) {
 			if (typeof entry === 'string' || !Array.isArray(entry.noteIds)) {
 				continue
 			}
 			for (const id of entry.noteIds) {
-				if (this.orphanNoteIds.includes(id) && !fileById.has(id)) {
+				if (orphanSet.has(id) && !fileById.has(id)) {
 					fileById.set(id, path)
 				}
 			}
@@ -618,16 +720,30 @@ export class FileManager {
 		if (!this.data.delete_removed_notes) {
 			return []
 		}
+		const scannedPaths = new Set(currentFiles.map((file) => file.path))
 		const storedIdsByPath: Record<string, number[]> = {}
 		for (const [path, entry] of Object.entries(this.file_hashes)) {
-			if (typeof entry !== 'string' && Array.isArray(entry.noteIds)) {
-				storedIdsByPath[path] = entry.noteIds
+			if (typeof entry === 'string' || !Array.isArray(entry.noteIds)) {
+				continue
 			}
+			// Layer 3 (ADR 0003): ignore File Records for files already deleted from the vault
+			// so a dead record cannot indefinitely pin a removed note alive in Anki.
+			if (!scannedPaths.has(path) && this.vault.pathExists && !this.vault.pathExists(path)) {
+				continue
+			}
+			storedIdsByPath[path] = entry.noteIds
 		}
 		const currentIdsByPath: Record<string, number[]> = {}
 		const explicitDeletes = new Set<number>()
 		for (const file of currentFiles) {
-			currentIdsByPath[file.path] = file.getNoteIdsInFile()
+			// Layer 1 (ADR 0003): any ID actively parsed for edit can never be orphaned in the same scan.
+			const ids = new Set<number>(file.getNoteIdsInFile())
+			for (const edit of file.notes_to_edit) {
+				if (edit.identifier != null) {
+					ids.add(edit.identifier)
+				}
+			}
+			currentIdsByPath[file.path] = Array.from(ids)
 			for (const id of file.notes_to_delete) {
 				explicitDeletes.add(id)
 			}
@@ -638,17 +754,118 @@ export class FileManager {
 	}
 
 	/**
-	 * Updates replace a note's whole tag list, so tags Anki set during study must
-	 * be read first. The notesInfo of the main batch runs too late: those updates
-	 * are already built by then.
+	 * Preflight read before mutating existing notes (ADR 0001):
+	 * 1. Detects model mismatches before sending updateNote so mismatched notes stay
+	 *    untouched when Allow Note Type Changes is off.
+	 * 2. Preserves Anki status tags (leech, marked) from the fetched note info (falling
+	 *    back to findNotes when a transport mock does not answer notesInfo).
+	 * 3. Reads current card decks so deck-only moves count in updatedNoteCount() just
+	 *    like dry-run's wouldUpdate.
+	 */
+	private async preflightEdits(): Promise<void> {
+		this.skippedUpdateIds = new Set()
+		this.preflightDeckByCard = new Map()
+		const edits = this.ownFiles.flatMap((file) => file.notes_to_edit)
+		const editIds = [...new Set(edits.map((parsed) => parsed.identifier).filter((id): id is number => id != null))]
+		if (editIds.length === 0) {
+			return
+		}
+		const infoById = new Map<number, AnkiNoteInfo>()
+		let notesInfoAvailable = false
+		// Nothing has been sent yet, so a failed read ends the scan here: updating
+		// without it could drop status tags or overwrite a note of another type.
+		const PREFLIGHT_NOTES_BATCH = 256
+		for (let i = 0; i < editIds.length; i += PREFLIGHT_NOTES_BATCH) {
+			const batch = await AnkiConnect.invoke<unknown>('notesInfo', {
+				notes: editIds.slice(i, i + PREFLIGHT_NOTES_BATCH)
+			})
+			if (!Array.isArray(batch)) {
+				if (notesInfoAvailable) {
+					throw new AnkiConnect.AnkiConnectError('notesInfo', 'malformed response from AnkiConnect')
+				}
+				break
+			}
+			const valid = batch.filter(
+				(entry): entry is AnkiNoteInfo =>
+					typeof entry === 'object' &&
+					entry !== null &&
+					typeof (entry as AnkiNoteInfo).noteId === 'number' &&
+					typeof (entry as AnkiNoteInfo).modelName === 'string'
+			)
+			if (valid.length > 0 || batch.length === 0) {
+				notesInfoAvailable = true
+			}
+			for (const info of valid) {
+				infoById.set(info.noteId, info)
+			}
+		}
+
+		if (notesInfoAvailable) {
+			for (const parsed of edits) {
+				if (parsed.identifier == null) {
+					continue
+				}
+				const info = infoById.get(parsed.identifier)
+				if (!info) {
+					continue
+				}
+				if (parsed.note.modelName && info.modelName && parsed.note.modelName !== info.modelName) {
+					this.skippedUpdateIds.add(parsed.identifier)
+				}
+				for (const tag of info.tags ?? []) {
+					if (
+						ANKI_STATUS_TAGS.includes(tag.toLowerCase()) &&
+						!parsed.note.tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())
+					) {
+						parsed.note.tags = [...parsed.note.tags, tag]
+					}
+				}
+			}
+			const cardIds = [
+				...new Set([...infoById.values()].flatMap((info) => (Array.isArray(info.cards) ? info.cards : [])))
+			]
+			if (cardIds.length > 0) {
+				try {
+					const PREFLIGHT_CARDS_BATCH = 512
+					for (let i = 0; i < cardIds.length; i += PREFLIGHT_CARDS_BATCH) {
+						const batch = await AnkiConnect.invoke<unknown>('cardsInfo', {
+							cards: cardIds.slice(i, i + PREFLIGHT_CARDS_BATCH)
+						})
+						if (!Array.isArray(batch)) {
+							break
+						}
+						for (const card of batch as Array<{ cardId?: unknown; deckName?: unknown }>) {
+							if (typeof card?.cardId === 'number' && typeof card?.deckName === 'string') {
+								this.preflightDeckByCard.set(card.cardId, card.deckName)
+							}
+						}
+					}
+				} catch (error) {
+					console.warn('[Obsidian_to_Anki] preflight cardsInfo failed:', error)
+				}
+			}
+			return
+		}
+		// Fallback when preflight notesInfo is unavailable (e.g. legacy transport mocks):
+		await this.keepAnkiStatusTags()
+	}
+
+	/**
+	 * Fallback status-tag preservation via findNotes when preflight notesInfo
+	 * was not answered.
 	 */
 	private async keepAnkiStatusTags(): Promise<void> {
 		const edits = this.ownFiles.flatMap((file) => file.notes_to_edit)
 		if (edits.length === 0) {
 			return
 		}
-		for (const tag of ANKI_STATUS_TAGS) {
-			const tagged = new Set(await AnkiConnect.invoke<number[]>('findNotes', { query: `tag:${tag}` }))
+		const taggedSets = await Promise.all(
+			ANKI_STATUS_TAGS.map(async (tag) => ({
+				tag,
+				tagged: new Set(await AnkiConnect.invoke<number[]>('findNotes', { query: `tag:${tag}` }))
+			}))
+		)
+		for (const { tag, tagged } of taggedSets) {
 			for (const parsed of edits) {
 				if (parsed.identifier != null && tagged.has(parsed.identifier) && !parsed.note.tags.includes(tag)) {
 					parsed.note.tags = [...parsed.note.tags, tag]
@@ -664,8 +881,13 @@ export class FileManager {
 		this.changedNoteIds = new Set()
 		this.failedUpdateIds = new Set()
 		this.unsavedFiles = new Set()
+		this.failedAddCount = 0
 		this.failedDeleteCount = 0
 		this.convertedCount = 0
+		this.deferredUpdates = []
+		this.deferredDeletes = []
+		this.deferredMediaRequests = []
+		this.deferredUndeletedFiles = new Set()
 		// One reflection call per scan decides which late actions this daemon
 		// supports. Failures degrade to the legacy paths (see detectSupportedActions).
 		const supported = await AnkiConnect.detectSupportedActions(['updateNote', 'updateNoteModel'])
@@ -674,7 +896,7 @@ export class FileManager {
 		if (this.useUpdateNote) {
 			console.info('AnkiConnect supports updateNote: field and tag updates will be consolidated.')
 		}
-		await this.keepAnkiStatusTags()
+		await this.preflightEdits()
 		console.info('Requesting addition of new deck into Anki...')
 		requests.push(createDecksFor(this.ownFiles))
 		let temp: AnkiConnect.AnkiConnectRequest[] = []
@@ -695,29 +917,94 @@ export class FileManager {
 		console.info('Requesting tag list...')
 		requests.push(AnkiConnect.getTags())
 		console.info('Requesting update of fields of existing notes')
-		for (const file of this.ownFiles) {
-			temp.push(file.getNoteUpdates(this.useUpdateNote))
+		const totalUpdates = this.ownFiles.reduce(
+			(sum, file) =>
+				sum +
+				file.notes_to_edit.filter(
+					(parsed) => parsed.identifier != null && !this.skippedUpdateIds.has(parsed.identifier)
+				).length,
+			0
+		)
+		if (totalUpdates > UPDATE_CHUNK_NOTES) {
+			for (const file of this.ownFiles) {
+				const batch = file.getNoteUpdates(this.useUpdateNote, this.skippedUpdateIds)
+				const actions = (batch.params['actions'] as AnkiConnect.AnkiConnectRequest[]) ?? []
+				const edits = file.notes_to_edit.filter(
+					(parsed) => parsed.identifier != null && !this.skippedUpdateIds.has(parsed.identifier)
+				)
+				actions.forEach((request, index) => {
+					this.deferredUpdates.push({ file, noteId: edits[index]?.identifier ?? undefined, request })
+				})
+			}
+			requests.push(AnkiConnect.multi([]))
+		} else {
+			for (const file of this.ownFiles) {
+				temp.push(file.getNoteUpdates(this.useUpdateNote, this.skippedUpdateIds))
+			}
+			requests.push(AnkiConnect.multi(temp))
+			temp = []
 		}
-		requests.push(AnkiConnect.multi(temp))
-		temp = []
 		console.info('Requesting deletion of notes..')
-		for (const file of this.ownFiles) {
-			temp.push(file.getDeleteNotes())
+		const totalDeletes =
+			this.ownFiles.reduce((sum, file) => sum + file.notes_to_delete.length, 0) + this.orphanNoteIds.length
+		if (totalDeletes > DELETE_CHUNK_NOTES) {
+			for (const file of this.ownFiles) {
+				if (file.notes_to_delete.length > 0) {
+					this.deferredDeletes.push({ file, noteIds: file.notes_to_delete })
+				}
+			}
+			if (this.orphanNoteIds.length > 0) {
+				this.deferredDeletes.push({ noteIds: this.orphanNoteIds })
+			}
+			requests.push(AnkiConnect.multi([]))
+		} else {
+			for (const file of this.ownFiles) {
+				temp.push(file.getDeleteNotes())
+			}
+			if (this.orphanNoteIds.length > 0) {
+				temp.push(AnkiConnect.deleteNotes(this.orphanNoteIds))
+			}
+			requests.push(AnkiConnect.multi(temp))
+			temp = []
 		}
-		if (this.orphanNoteIds.length > 0) {
-			temp.push(AnkiConnect.deleteNotes(this.orphanNoteIds))
-		}
-		requests.push(AnkiConnect.multi(temp))
-		temp = []
 		console.info('Requesting addition of media...')
 		const inAnki = await this.mediaInAnki()
+		// Track vault paths claiming each Anki basename (ADR 0002: refuse silent collisions).
+		const claimedByKey = new Map<string, string>()
+		const movedLinks = new Set<string>()
+		for (const [recordedLink, record] of Object.entries(this.mediaRecords)) {
+			// A file moved or deleted since it was sent no longer claims the name.
+			if (this.vault.pathExists && !this.vault.pathExists(record.path)) {
+				movedLinks.add(recordedLink)
+				continue
+			}
+			claimedByKey.set(mediaKey(recordedLink), record.path)
+		}
 		for (const file of this.ownFiles) {
 			for (const mediaLink of file.formatter.detectedMedia) {
-				if (this.added_media_set.has(mediaLink) && (inAnki === null || inAnki.has(mediaKey(mediaLink)))) {
+				const key = mediaKey(mediaLink)
+				const dataFile = this.vault.getFirstLinkpathDest(mediaLink, file.path)
+				if (dataFile && inAnki !== null && movedLinks.delete(mediaLink)) {
+					// Only the bytes can tie the file at its new path to Anki's copy: compare them below.
+					delete this.mediaRecords[mediaLink]
+					this.mediaRecordsChanged = true
+					this.added_media_set.delete(mediaLink)
+				}
+				const cachedInAnki = this.added_media_set.has(mediaLink) && (inAnki === null || inAnki.has(key))
+				if (cachedInAnki) {
+					const recordedPath = movedLinks.has(mediaLink)
+						? undefined
+						: (this.mediaRecords[mediaLink]?.path ?? claimedByKey.get(key))
+					if (dataFile && recordedPath && recordedPath !== dataFile.path) {
+						this.scanIssues.push({
+							file: file.path,
+							kind: 'media-collision',
+							error: `${basename(mediaLink)} (${dataFile.path}) collides with ${recordedPath} in Anki's flat media folder. Rename one of the files.`
+						})
+					}
 					continue
 				}
 				console.log('Adding media file: ', mediaLink)
-				const dataFile = this.vault.getFirstLinkpathDest(mediaLink, file.path)
 				if (!dataFile) {
 					console.warn("Couldn't locate media file ", mediaLink)
 					this.scanIssues.push({
@@ -725,20 +1012,198 @@ export class FileManager {
 						kind: 'media-missing',
 						error: `Couldn't locate media file ${mediaLink}`
 					})
-				} else {
-					// Located successfully, so treat as if we've added the media
-					this.added_media_set.add(mediaLink)
-					inAnki?.add(mediaKey(mediaLink))
-					const realPath = this.vault.getFullPath(dataFile.path)
-					this.mediaUploads.push({ file: file.path, link: mediaLink, dataFile })
-					temp.push(AnkiConnect.storeMediaFileByPath(basename(mediaLink), realPath))
+					continue
 				}
+				const existingClaim = claimedByKey.get(key)
+				if (existingClaim && existingClaim !== dataFile.path) {
+					this.scanIssues.push({
+						file: file.path,
+						kind: 'media-collision',
+						error: `${basename(mediaLink)} (${dataFile.path}) collides with ${existingClaim} in Anki's flat media folder. Rename one of the files.`
+					})
+					continue
+				}
+				if (existingClaim === dataFile.path && this.mediaUploads.some((u) => mediaKey(u.link) === key)) {
+					// Same physical vault file referenced via a second link spelling in this scan.
+					this.added_media_set.add(mediaLink)
+					continue
+				}
+				// Guard against overwriting an unrecorded file that already exists in Anki (ADR 0002).
+				if (!this.added_media_set.has(mediaLink) && inAnki !== null && inAnki.has(key)) {
+					const decision = await decideMedia(
+						this.vault,
+						{ link: mediaLink, dataFile },
+						inAnki.get(key)
+					).catch((error) => {
+						this.scanIssues.push(compareFailedIssue(file.path, mediaLink, error))
+						return null
+					})
+					if (decision === null) {
+						continue
+					}
+					if (decision.action === 'keep') {
+						this.added_media_set.add(mediaLink)
+						claimedByKey.set(key, dataFile.path)
+						this.recordMedia(mediaLink, dataFile, decision.hash)
+						continue
+					}
+					this.scanIssues.push(mediaDiffersIssue(mediaLink, dataFile, true))
+					continue
+				}
+				// Capture pre-upload hash & stat before sending (prevents TOCTOU race).
+				let preHash: string | undefined
+				const mtime = dataFile.stat?.mtime ?? 0
+				const size = dataFile.stat?.size ?? 0
+				try {
+					preHash = hashBytes(await this.vault.readBinary(dataFile))
+				} catch (error) {
+					console.warn(`Could not read ${mediaLink} before upload: `, error)
+				}
+				// Located successfully, so treat as if we've added the media
+				this.added_media_set.add(mediaLink)
+				claimedByKey.set(key, dataFile.path)
+				inAnki?.set(key, basename(mediaLink))
+				const realPath = this.vault.getFullPath(dataFile.path)
+				this.mediaUploads.push({ file: file.path, link: mediaLink, dataFile, preHash, mtime, size })
+				temp.push(AnkiConnect.storeMediaFileByPath(basename(mediaLink), realPath))
 			}
 		}
-		requests.push(AnkiConnect.multi(temp))
+		if (temp.length > MEDIA_CHUNK_FILES) {
+			this.deferredMediaRequests = temp
+			requests.push(AnkiConnect.multi([]))
+		} else {
+			requests.push(AnkiConnect.multi(temp))
+		}
 		temp = []
 		this.requests_1_result = await AnkiConnect.invoke<unknown[]>('multi', { actions: requests })
+		await this.runDeferredChunks()
 		await this.parse_requests_1()
+	}
+
+	/**
+	 * Sends oversized update/delete/media workloads in bounded chunks right after the
+	 * main multi (so notesInfo in main multi still sees pre-update state, and small scans
+	 * keep the exact single-multi wire shape).
+	 */
+	private async runDeferredChunks(): Promise<void> {
+		this.deferredFailure = undefined
+		if (this.deferredUpdates.length > 0) {
+			const totalChunks = Math.ceil(this.deferredUpdates.length / UPDATE_CHUNK_NOTES)
+			for (let i = 0; i < this.deferredUpdates.length; i += UPDATE_CHUNK_NOTES) {
+				const slice = this.deferredUpdates.slice(i, i + UPDATE_CHUNK_NOTES)
+				console.info(
+					`Updating ${slice.length} notes in Anki (part ${Math.floor(i / UPDATE_CHUNK_NOTES) + 1} of ${totalChunks})...`
+				)
+				const results = await this.sendDeferred(slice.map((item) => item.request))
+				if (Array.isArray(results)) {
+					results.forEach((entry, index) => {
+						const item = slice[index]
+						for (const error of actionErrors(entry)) {
+							this.scanIssues.push({
+								file: item.file.path,
+								kind: 'update-note',
+								error,
+								...(item.noteId === undefined ? {} : { noteId: item.noteId })
+							})
+							if (item.noteId !== undefined) {
+								this.failedUpdateIds.add(item.noteId)
+							}
+						}
+					})
+				}
+			}
+			this.deferredUpdates = []
+		}
+		if (this.deferredDeletes.length > 0) {
+			for (const entry of this.deferredDeletes) {
+				for (let i = 0; i < entry.noteIds.length; i += DELETE_CHUNK_NOTES) {
+					const chunkIds = entry.noteIds.slice(i, i + DELETE_CHUNK_NOTES)
+					try {
+						await this.invokeDeferred('deleteNotes', { notes: chunkIds })
+					} catch (error) {
+						this.scanIssues.push({
+							file: entry.file?.path ?? '',
+							kind: 'delete-note',
+							error: issueMessage(error)
+						})
+						this.failedDeleteCount += chunkIds.length
+						if (entry.file) {
+							this.deferredUndeletedFiles.add(entry.file.path)
+						}
+					}
+				}
+			}
+			this.deferredDeletes = []
+		}
+		if (this.deferredMediaRequests.length > 0) {
+			const totalChunks = Math.ceil(this.deferredMediaRequests.length / MEDIA_CHUNK_FILES)
+			for (let i = 0; i < this.deferredMediaRequests.length; i += MEDIA_CHUNK_FILES) {
+				const reqSlice = this.deferredMediaRequests.slice(i, i + MEDIA_CHUNK_FILES)
+				const uploadSlice = this.mediaUploads.slice(i, i + MEDIA_CHUNK_FILES)
+				console.info(
+					`Uploading ${reqSlice.length} media files to Anki (part ${Math.floor(i / MEDIA_CHUNK_FILES) + 1} of ${totalChunks})...`
+				)
+				const results = await this.sendDeferred(reqSlice)
+				if (Array.isArray(results)) {
+					for (let j = 0; j < results.length; j++) {
+						const item = results[j] as { error?: unknown } | null
+						const upload = uploadSlice[j]
+						if (item && item.error != null) {
+							if (upload) {
+								this.added_media_set.delete(upload.link)
+							}
+							this.scanIssues.push({
+								file: upload?.file ?? '',
+								kind: 'media',
+								error: issueMessage(item.error)
+							})
+						} else if (upload) {
+							await this.recordUpload(upload)
+							this.scanIssues = this.scanIssues.filter(
+								(issue) =>
+									!(
+										issue.kind === 'media-differs' &&
+										issue.file === upload.dataFile.path &&
+										issue.error.includes("not in Anki's media folder")
+									)
+							)
+						}
+					}
+				}
+			}
+			this.deferredMediaRequests = []
+			this.mediaUploads = []
+		}
+	}
+
+	/**
+	 * Sends one deferred chunk. The main multi may just have created notes whose IDs
+	 * are not in the Markdown yet, so a chunk that fails must not end the scan: it
+	 * comes back as one error per action, which is reported and tried again later.
+	 * Once Anki stops answering, later chunks fail at once instead of each waiting
+	 * for its own timeout with those IDs still unwritten.
+	 */
+	private async sendDeferred(actions: AnkiConnect.AnkiConnectRequest[]): Promise<unknown> {
+		try {
+			return await this.invokeDeferred('multi', { actions })
+		} catch (error) {
+			return actions.map(() => ({ error: issueMessage(error), result: null }))
+		}
+	}
+
+	private async invokeDeferred(action: string, params: Record<string, unknown>): Promise<unknown> {
+		if (this.deferredFailure !== undefined) {
+			throw new Error(this.deferredFailure)
+		}
+		try {
+			return await AnkiConnect.invoke<unknown>(action, params)
+		} catch (error) {
+			// An AnkiConnectError is an answer: the next chunk may well work.
+			if (!(error instanceof AnkiConnect.AnkiConnectError)) {
+				this.deferredFailure = issueMessage(error)
+			}
+			throw error
+		}
 	}
 
 	/**
@@ -770,8 +1235,12 @@ export class FileManager {
 
 	/** Writes the IDs Anki just gave a file, before anything else of the scan can fail. */
 	private async writeIdsNow(ownFile: AllFile, obFile: TFile): Promise<void> {
+		const createdIds = (ownFile.note_ids ?? []).filter((id): id is number => id != null)
 		ownFile.writeIDs()
-		if (await this.saveFile(ownFile, obFile)) {
+		// Clear chunked-add buffers immediately so a failing main batch can never stamp these IDs twice.
+		ownFile.pendingAdds = []
+		ownFile.note_ids = []
+		if (await this.saveFile(ownFile, obFile, createdIds)) {
 			ownFile.original_file = ownFile.file
 		} else {
 			ownFile.file = ownFile.original_file
@@ -779,58 +1248,104 @@ export class FileManager {
 		}
 	}
 
+	/** Best-effort delete of freshly minted note IDs whose Markdown file conflicted mid-sync (ADR 0001). */
+	private async rollbackCreatedNotes(noteIds: number[], path: string): Promise<boolean> {
+		if (noteIds.length === 0) {
+			return false
+		}
+		try {
+			await AnkiConnect.invoke('deleteNotes', { notes: noteIds })
+			return true
+		} catch (error) {
+			console.warn(`Could not roll back ${noteIds.length} note(s) for conflicted file ${path}:`, error)
+			return false
+		}
+	}
+
 	/**
 	 * Writes the file's new text. process() hands us the file's current text: if
 	 * the user edited it while the sync ran, the ID offsets no longer apply, so
-	 * their edit is kept and reported instead. Returns false when nothing was written.
+	 * their edit is kept and reported instead, as is a failed write. Returns false when nothing was written.
 	 */
-	private async saveFile(ownFile: AllFile, obFile: TFile): Promise<boolean> {
+	private async saveFile(ownFile: AllFile, obFile: TFile, createdIds: number[] = []): Promise<boolean> {
 		if (ownFile.file === ownFile.original_file) {
 			return true
 		}
 		let conflicted = false
-		await this.vault.process(obFile, (current) => {
-			if (current !== ownFile.original_file) {
-				conflicted = true
-				return current
+		let writeError: string | undefined
+		try {
+			await this.vault.process(obFile, (current) => {
+				if (current !== ownFile.original_file) {
+					conflicted = true
+					return current
+				}
+				return ownFile.file
+			})
+		} catch (error) {
+			// Deleted or locked mid-sync. The other files still need their IDs written.
+			writeError = issueMessage(error)
+		}
+		if (writeError !== undefined || conflicted) {
+			const reason =
+				writeError === undefined
+					? 'File was edited during the sync'
+					: `File could not be written during the sync (${writeError})`
+			const rolledBack = await this.rollbackCreatedNotes(createdIds, ownFile.path)
+			if (rolledBack) {
+				this.failedAddCount += createdIds.length
 			}
-			return ownFile.file
-		})
-		if (conflicted) {
 			this.scanIssues.push({
 				file: ownFile.path,
 				kind: 'file-changed',
-				error: 'File was edited during the sync; note IDs were not written. Re-scan may create duplicate cards.'
+				error: rolledBack
+					? `${reason}; note IDs were not written and newly created notes were rolled back.`
+					: `${reason}; note IDs were not written. Re-scan may create duplicate cards.`
 			})
+		} else {
+			// Read now, not when the scan ends: a later edit must not pass for our own write.
+			if (obFile?.stat) {
+				this.readStats.set(ownFile.path, { mtime: obFile.stat.mtime, size: obFile.stat.size })
+			}
+			return true
 		}
-		return !conflicted
+		return false
 	}
 
 	/** Reads the IDs of the notes added for `files`, one batch entry per file, into each file's note_ids. */
 	private readAddResults(files: AllFile[], addedIds: Requests1Result[0]): void {
 		let note_ids_array_by_file: NonNullable<Requests1Result[0]['result']>
 		try {
-			note_ids_array_by_file = AnkiConnect.parse(addedIds) ?? []
+			note_ids_array_by_file = addedIds ? (AnkiConnect.parse(addedIds) ?? []) : []
 		} catch (error) {
 			console.error('Error: ', error)
-			note_ids_array_by_file = addedIds.result ?? []
+			note_ids_array_by_file = addedIds?.result ?? []
 			this.scanIssues.push({ file: '', kind: 'add-notes', error: issueMessage(error) })
+			if (note_ids_array_by_file.length === 0) {
+				this.failedAddCount += files.reduce((sum, file) => sum + file.all_notes_to_add.length, 0)
+			}
 		}
 		for (let i = 0; i < note_ids_array_by_file.length; i++) {
 			const file = files[i]
+			if (!file) {
+				continue
+			}
+			const entry = note_ids_array_by_file[i]
 			let file_response: addNoteResponse[]
 			try {
-				file_response = AnkiConnect.parse(note_ids_array_by_file[i]) ?? []
+				file_response = entry ? (AnkiConnect.parse(entry) ?? []) : []
 			} catch (error) {
 				console.error('Error: ', error)
-				file_response = note_ids_array_by_file[i].result ?? []
+				file_response = entry?.result ?? []
 				this.scanIssues.push({ file: file.path, kind: 'add-notes-file', error: issueMessage(error) })
+				if (file_response.length === 0) {
+					this.failedAddCount += file.all_notes_to_add.length
+				}
 			}
 			file.note_ids = []
 			for (let j = 0; j < file_response.length; j++) {
 				const response = file_response[j]
 				try {
-					file.note_ids.push(AnkiConnect.parse(response))
+					file.note_ids.push(response ? AnkiConnect.parse(response) : null)
 				} catch (error) {
 					console.warn(
 						'Failed to add note ',
@@ -840,7 +1355,8 @@ export class FileManager {
 						' due to error ',
 						error
 					)
-					file.note_ids.push(response.result)
+					file.note_ids.push(response?.result ?? null)
+					this.failedAddCount += 1
 					this.scanIssues.push({ file: file.path, kind: 'add-note', error: issueMessage(error) })
 				}
 			}
@@ -848,23 +1364,42 @@ export class FileManager {
 	}
 
 	/**
-	 * The media Anki holds now. `Added Media` only says a file was sent once, and
-	 * Anki can drop it later, as Check Media does with files no card uses. Null
-	 * when nothing needs checking or Anki can't say: then that cache decides.
+	 * Map of normalized mediaKey -> actual filename in Anki's media folder.
+	 * Listed whenever scanned files reference media so both dropped cached files
+	 * and unrecorded Anki basename collisions (ADR 0002) are detected.
 	 */
-	private async mediaInAnki(): Promise<Set<string> | null> {
-		const needsCheck = this.ownFiles.some((file) =>
-			[...file.formatter.detectedMedia].some((link) => this.added_media_set.has(link))
-		)
-		if (!needsCheck) {
+	private async mediaInAnki(): Promise<Map<string, string> | null> {
+		const hasMedia = this.ownFiles.some((file) => file.formatter.detectedMedia.size > 0)
+		if (!hasMedia) {
 			return null
 		}
 		try {
 			const names = await AnkiConnect.invoke<string[]>('getMediaFilesNames', { pattern: '*' })
-			return new Set(names.map(mediaKey))
+			const map = new Map<string, string>()
+			for (const name of names) {
+				map.set(mediaKey(name), name)
+			}
+			return map
 		} catch (error) {
 			console.warn('Could not list the media in Anki: ', error)
 			return null
+		}
+	}
+
+	/** Prune Media Records & Added Media for files removed from the vault (Whole-Vault Scans, ADR 0002). */
+	pruneDeletedMedia(): void {
+		if (!this.vault.pathExists) {
+			return
+		}
+		const pathExists = this.vault.pathExists
+		const changed = pruneMediaState(this.added_media_set, this.mediaRecords, (link, record) => {
+			if (record?.path) {
+				return pathExists(record.path)
+			}
+			return this.vault.getFirstLinkpathDest(link, '') !== null
+		})
+		if (changed) {
+			this.mediaRecordsChanged = true
 		}
 	}
 
@@ -878,13 +1413,27 @@ export class FileManager {
 	async refreshChangedMedia(): Promise<void> {
 		this.resentMedia = []
 		this.mediaIssues = []
-		const candidates = staleMedia(this.vault, this.added_media_set, this.mediaRecords)
-		for (const candidate of candidates.slice(0, MEDIA_CHECKS_PER_SCAN)) {
+		const candidates = staleMedia(this.vault, this.added_media_set, this.mediaRecords).slice(
+			0,
+			MEDIA_CHECKS_PER_SCAN
+		)
+		const decisions = await mapConcurrent(candidates, MEDIA_COMPARE_CONCURRENCY, async (candidate) => {
 			try {
-				await this.applyMediaDecision(candidate, await decideMedia(this.vault, candidate))
+				return { candidate, decision: await decideMedia(this.vault, candidate) }
 			} catch (error) {
+				return { candidate, error }
+			}
+		})
+		for (const item of decisions) {
+			if ('error' in item) {
 				// Filed under the image, not a note file: no note has to be retried for this.
-				this.mediaIssues.push(compareFailedIssue(candidate.dataFile.path, candidate.link, error))
+				this.mediaIssues.push(compareFailedIssue(item.candidate.dataFile.path, item.candidate.link, item.error))
+				continue
+			}
+			try {
+				await this.applyMediaDecision(item.candidate, item.decision)
+			} catch (error) {
+				this.mediaIssues.push(compareFailedIssue(item.candidate.dataFile.path, item.candidate.link, error))
 			}
 		}
 		this.scanIssues = [...this.mediaIssues]
@@ -916,6 +1465,19 @@ export class FileManager {
 		this.mediaRecordsChanged = true
 	}
 
+	/** Missing media files referenced by scanned notes (for normal dry-runs). */
+	findMissingMedia(): ScanIssue[] {
+		const issues: ScanIssue[] = []
+		for (const file of this.ownFiles) {
+			for (const link of file.formatter.detectedMedia) {
+				if (!this.vault.getFirstLinkpathDest(link, file.path)) {
+					issues.push({ file: file.path, kind: 'media-missing', error: `Couldn't locate media file ${link}` })
+				}
+			}
+		}
+		return issues
+	}
+
 	/**
 	 * Compares the files the scanned notes cite with Anki's copies, writing nothing.
 	 * Costs one request per file, which is why only an everyFile dry-run calls it.
@@ -925,6 +1487,7 @@ export class FileManager {
 	async findMediaDifferences(skip: ReadonlySet<string> = new Set()): Promise<ScanIssue[]> {
 		const issues: ScanIssue[] = []
 		const compared = new Set<string>(skip)
+		const toCompare: Array<{ filePath: string; link: string; dataFile: TFile }> = []
 		for (const file of this.ownFiles) {
 			for (const link of file.formatter.detectedMedia) {
 				const dataFile = this.vault.getFirstLinkpathDest(link, file.path)
@@ -932,11 +1495,18 @@ export class FileManager {
 					issues.push({ file: file.path, kind: 'media-missing', error: `Couldn't locate media file ${link}` })
 				} else if (!compared.has(dataFile.path)) {
 					compared.add(dataFile.path)
-					const issue = await compareMedia(this.vault, file.path, link, dataFile)
-					if (issue) {
-						issues.push(issue)
-					}
+					toCompare.push({ filePath: file.path, link, dataFile })
 				}
+			}
+		}
+		const comparedIssues = await mapConcurrent(
+			toCompare,
+			MEDIA_COMPARE_CONCURRENCY,
+			({ filePath, link, dataFile }) => compareMedia(this.vault, filePath, link, dataFile)
+		)
+		for (const issue of comparedIssues) {
+			if (issue) {
+				issues.push(issue)
 			}
 		}
 		return issues
@@ -957,15 +1527,22 @@ export class FileManager {
 			deletes: response[4],
 			media: response[5]
 		}
-		if (batch.media.result.length >= 1 && batch.media.result[0].error != null) {
+		const mediaResults = Array.isArray(batch.media?.result) ? batch.media.result : []
+		if (batch.media?.error != null) {
+			for (const upload of this.mediaUploads) {
+				this.added_media_set.delete(upload.link)
+			}
+			this.scanIssues.push({ file: '', kind: 'media', error: issueMessage(batch.media.error) })
+		}
+		if (mediaResults.length >= 1 && mediaResults[0]?.error != null) {
 			this.notifier.notify('Please update AnkiConnect! The way the script has added media files has changed.')
 			console.warn('Please update AnkiConnect! The way the script has added media files has changed.')
 		}
 		// Per-item upload failures were previously silent (only the legacy
 		// result[0] check above existed). Attribute each failed upload to its
 		// file; the scan otherwise completes normally.
-		for (let i = 0; i < batch.media.result.length; i++) {
-			const item = batch.media.result[i]
+		for (let i = 0; i < mediaResults.length; i++) {
+			const item = mediaResults[i]
 			if (item && item.error != null) {
 				const upload = this.mediaUploads[i]
 				// Marked as added when queued; a failed upload must be queued again.
@@ -978,11 +1555,22 @@ export class FileManager {
 					error: issueMessage(item.error)
 				})
 			} else if (item && this.mediaUploads[i]) {
-				await this.recordUpload(this.mediaUploads[i])
+				const upload = this.mediaUploads[i]
+				await this.recordUpload(upload)
+				// If refreshChangedMedia earlier flagged this file as missing from Anki
+				// ("not in Anki's media folder"), the upload just restored it.
+				this.scanIssues = this.scanIssues.filter(
+					(issue) =>
+						!(
+							issue.kind === 'media-differs' &&
+							issue.file === upload.dataFile.path &&
+							issue.error.includes("not in Anki's media folder")
+						)
+				)
 			}
 		}
 		this.readUpdateResults(batch.updates)
-		const undeletedFiles = this.readDeleteResults(batch.deletes)
+		const undeletedFiles = new Set([...this.readDeleteResults(batch.deletes), ...this.deferredUndeletedFiles])
 		this.readAddResults(this.ownFiles, batch.addedIds)
 		// Per-file fault isolation: one file's malformed notesInfo must not
 		// abort the remaining files (or the tag list, ID stamping, and
@@ -1021,19 +1609,26 @@ export class FileManager {
 			for (let j = 0; j < file_response.length; j++) {
 				const note_response = file_response[j]
 				const noteToEdit = file.notes_to_edit[j]
-				if (!note_response || !noteToEdit) {
+				if (!note_response || !noteToEdit || !Array.isArray(note_response.cards)) {
 					continue
 				}
-				temp.push(...note_response.cards)
-				file.note_edit_deck_map.push({
-					card_ids: note_response.cards,
-					deck: noteToEdit.note.deckName
-				})
+				const isMismatch =
+					Boolean(noteToEdit.note.modelName && note_response.modelName) &&
+					noteToEdit.note.modelName !== note_response.modelName
+				// When conversion is off, a Model Mismatch stays completely untouched (ADR 0001):
+				// do not queue deck moves or tag updates for its cards.
+				if (!(isMismatch && !this.data.allow_note_type_changes)) {
+					temp.push(...note_response.cards)
+					file.note_edit_deck_map.push({
+						card_ids: note_response.cards,
+						deck: noteToEdit.note.deckName
+					})
+				}
 				// The batch runs in order, so this read shows the note before its
 				// update: it tells which notes the scan really changed.
 				if (
 					noteToEdit.identifier != null &&
-					noteToEdit.note.modelName === note_response.modelName &&
+					!isMismatch &&
 					isContentMismatch(noteToEdit.note, file.noteTagsFor(noteToEdit), note_response)
 				) {
 					this.changedNoteIds.add(noteToEdit.identifier)
@@ -1049,6 +1644,31 @@ export class FileManager {
 				this.detectModelChange(file, noteToEdit, note_response.modelName)
 			}
 			file.card_ids = temp
+			// Count deck-only changes in updatedNoteCount() to match dry-run's wouldUpdate (ADR 0001).
+			if (this.preflightDeckByCard.size > 0 && file.card_ids.length > 0) {
+				const targets = file.getTargetDeckByCard()
+				for (let j = 0; j < file_response.length; j++) {
+					const note_response = file_response[j]
+					const noteToEdit = file.notes_to_edit[j]
+					if (
+						!note_response ||
+						!noteToEdit ||
+						noteToEdit.identifier == null ||
+						!Array.isArray(note_response.cards) ||
+						noteToEdit.note.modelName !== note_response.modelName
+					) {
+						continue
+					}
+					const deckMoved = note_response.cards.some((cardId) => {
+						const currentDeck = this.preflightDeckByCard.get(cardId)
+						const targetDeck = targets.get(cardId)
+						return currentDeck !== undefined && targetDeck !== undefined && currentDeck !== targetDeck
+					})
+					if (deckMoved) {
+						this.changedNoteIds.add(noteToEdit.identifier)
+					}
+				}
+			}
 		}
 		for (let i = 0; i < this.ownFiles.length; i++) {
 			const ownFile = this.ownFiles[i]
@@ -1057,12 +1677,16 @@ export class FileManager {
 			if (this.unsavedFiles.has(ownFile)) {
 				continue
 			}
+			const createdIds = (ownFile.note_ids ?? []).filter((id): id is number => id != null)
 			ownFile.writeIDs()
 			// A DELETE line stays until the delete worked, so the retry can see it.
 			if (!undeletedFiles.has(ownFile.path)) {
 				ownFile.removeEmpties()
 			}
-			await this.saveFile(ownFile, this.files[i])
+			if (!(await this.saveFile(ownFile, this.files[i], createdIds))) {
+				ownFile.file = ownFile.original_file
+				this.unsavedFiles.add(ownFile)
+			}
 		}
 		await this.requests_2()
 		if (this.scanIssues.length > 0) {
@@ -1073,29 +1697,54 @@ export class FileManager {
 	}
 
 	/**
-	 * Remembers what an upload sent. A failed read only leaves the file without a
-	 * record, which a later scan repairs by comparing it with Anki.
+	 * Remembers what an upload sent using the hash/stat captured before upload
+	 * (avoiding post-batch TOCTOU races). If pre-read failed, leaves the file
+	 * unrecorded so a later scan compares it with Anki.
 	 */
-	private async recordUpload({ link, dataFile }: { link: string; dataFile: TFile }): Promise<void> {
-		try {
-			this.recordMedia(link, dataFile, hashBytes(await this.vault.readBinary(dataFile)))
-		} catch (error) {
-			console.warn(`Could not record the upload of ${link}: `, error)
+	private async recordUpload(upload: {
+		link: string
+		dataFile: TFile
+		preHash?: string
+		mtime?: number
+		size?: number
+	}): Promise<void> {
+		if (upload.preHash === undefined) {
+			return
 		}
+		this.mediaRecords[upload.link] = {
+			path: upload.dataFile.path,
+			hash: upload.preHash,
+			mtime: upload.mtime ?? upload.dataFile.stat?.mtime ?? 0,
+			size: upload.size ?? upload.dataFile.stat?.size ?? 0
+		}
+		this.mediaRecordsChanged = true
 	}
 
 	/** Attribute failed note updates to their file and note. */
 	private readUpdateResults(updates: unknown): void {
 		const perFile = actionResults(updates)
 		if (perFile.length === 0) {
-			for (const error of actionErrors(updates)) {
+			const errors = actionErrors(updates)
+			for (const error of errors) {
 				this.scanIssues.push({ file: '', kind: 'update-note', error })
+			}
+			if (errors.length > 0) {
+				for (const file of this.ownFiles) {
+					for (const parsed of file.notes_to_edit) {
+						if (parsed.identifier != null) {
+							this.failedUpdateIds.add(parsed.identifier)
+						}
+					}
+				}
 			}
 			return
 		}
 		perFile.forEach((fileEntry, fileIndex) => {
 			const file = this.ownFiles[fileIndex]
-			const edits = file?.notes_to_edit.filter((parsed) => parsed.identifier != null) ?? []
+			const edits =
+				file?.notes_to_edit.filter(
+					(parsed) => parsed.identifier != null && !this.skippedUpdateIds.has(parsed.identifier)
+				) ?? []
 			const results = actionResults(fileEntry)
 			if (results.length === 0) {
 				for (const error of actionErrors(fileEntry)) {
@@ -1203,7 +1852,7 @@ export class FileManager {
 	 * previous record stays, so the next scan sees it as changed and tries again.
 	 */
 	getHashes(): FileHashes {
-		const result: FileHashes = {}
+		const result: FileHashes = { ...this.refreshedStats }
 		const retry = new Set(this.scanIssues.filter((i) => RETRYABLE_ISSUES.has(i.kind)).map((i) => i.file))
 		for (let i = 0; i < this.ownFiles.length; i++) {
 			const file = this.ownFiles[i]
@@ -1212,10 +1861,13 @@ export class FileManager {
 			if (retry.has('') || retry.has(file.path)) {
 				continue
 			}
+			// The stat from when this scan last read or wrote the file, so an edit made
+			// while it talked to Anki is never masked.
+			const stat = this.readStats.get(file.path) ?? obFile?.stat
 			result[file.path] = {
 				hash: file.getHash(),
-				mtime: obFile?.stat?.mtime ?? 0,
-				size: obFile?.stat?.size ?? 0,
+				mtime: stat?.mtime ?? 0,
+				size: stat?.size ?? 0,
 				noteIds: file.getNoteIdsInFile()
 			}
 		}
@@ -1278,7 +1930,7 @@ export class FileManager {
 			console.info('Requesting tags to be replaced...')
 			targets = []
 			for (const file of this.ownFiles) {
-				const update = file.getUpdateTags()
+				const update = file.getUpdateTags(this.skippedUpdateIds)
 				const actions = update.params['actions']
 				if (Array.isArray(actions) && actions.length > 0) {
 					temp.push(update)
@@ -1299,18 +1951,20 @@ export class FileManager {
 			this.modelChangeActions = []
 			this.modelChangeTargets = []
 		}
-		const results = await AnkiConnect.invoke<unknown>('multi', { actions: requests })
-		if (Array.isArray(results)) {
-			batches.forEach((batch, index) => {
-				// A batch nothing was sent for has no result worth reading.
-				if (batch.targets.length === 0) {
-					return
-				}
-				const failed = this.readFollowUpResults(results[index], batch.kind, batch.targets)
-				if (index === conversionIndex) {
-					this.convertedCount = batch.targets.length - failed
-				}
-			})
+		if (batches.some((batch) => batch.targets.length > 0)) {
+			const results = await AnkiConnect.invoke<unknown>('multi', { actions: requests })
+			if (Array.isArray(results)) {
+				batches.forEach((batch, index) => {
+					// A batch nothing was sent for has no result worth reading.
+					if (batch.targets.length === 0) {
+						return
+					}
+					const failed = this.readFollowUpResults(results[index], batch.kind, batch.targets)
+					if (index === conversionIndex) {
+						this.convertedCount = batch.targets.length - failed
+					}
+				})
+			}
 		}
 		await this.syncToAnkiWeb()
 		console.info('All done!')

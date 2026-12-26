@@ -174,6 +174,9 @@ export function createFileData(data: ParsedSettings, deckName: string, tags: str
 	return {
 		fields_dict: data.fields_dict,
 		custom_regexps: data.custom_regexps,
+		...(data.compiled_custom_regexps === undefined
+			? {}
+			: { compiled_custom_regexps: data.compiled_custom_regexps }),
 		file_link_fields: data.file_link_fields,
 		context_fields: data.context_fields,
 		template: {

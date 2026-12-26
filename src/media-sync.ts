@@ -5,6 +5,9 @@ import { basename } from 'path'
 import * as AnkiConnect from './anki'
 import type { ScanIssue, VaultPort } from './files-manager'
 import { hashBytes, MEDIA_CHECKS_PER_SCAN, type MediaRecord, type MediaRecords } from './media-records'
+import { mapConcurrent } from './scan-optimizations'
+
+const MEDIA_COMPARE_CONCURRENCY = 5
 
 /** The vault reads a media decision needs. */
 type MediaVault = Pick<VaultPort, 'readBinary' | 'getFirstLinkpathDest'>
@@ -82,16 +85,31 @@ export function staleMedia(vault: MediaVault, sent: Iterable<string>, records: M
 	return [...changed, ...unrecorded]
 }
 
+/** Retrieve a media file from Anki, retrying with NFC spelling when the link used NFD. */
+async function retrieveFromAnki(link: string, actualName?: string): Promise<string | false> {
+	const name = actualName ?? basename(link)
+	const encoded = await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: name })
+	if (encoded !== false) {
+		return encoded
+	}
+	const nfc = name.normalize('NFC')
+	if (nfc !== name) {
+		return await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: nfc })
+	}
+	return false
+}
+
 export async function decideMedia(
 	vault: MediaVault,
-	{ link, dataFile, record }: MediaCandidate
+	{ link, dataFile, record }: MediaCandidate,
+	actualName?: string
 ): Promise<MediaDecision> {
 	const hash = hashBytes(await vault.readBinary(dataFile))
 	const sentHash = record?.hash ?? null
 	if (hash === sentHash) {
 		return { action: 'keep', hash }
 	}
-	const encoded = await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: basename(link) })
+	const encoded = await retrieveFromAnki(link, actualName)
 	if (encoded === false) {
 		return { action: 'report', inAnki: false }
 	}
@@ -111,19 +129,25 @@ export async function planChangedMedia(
 	const resent: string[] = []
 	const paths = new Set<string>()
 	const issues: ScanIssue[] = []
-	const recorded = staleMedia(vault, sent, records).filter((candidate) => typeof candidate.record?.hash === 'string')
-	for (const candidate of recorded.slice(0, MEDIA_CHECKS_PER_SCAN)) {
-		const { link, dataFile } = candidate
+	const recorded = staleMedia(vault, sent, records)
+		.filter((candidate) => typeof candidate.record?.hash === 'string')
+		.slice(0, MEDIA_CHECKS_PER_SCAN)
+	const outcomes = await mapConcurrent(recorded, MEDIA_COMPARE_CONCURRENCY, async (candidate) => {
 		try {
-			const decision = await decideMedia(vault, candidate)
-			if (decision.action === 'send') {
-				resent.push(basename(link))
-				paths.add(dataFile.path)
-			} else if (decision.action === 'report') {
-				issues.push(mediaDiffersIssue(link, dataFile, decision.inAnki))
-			}
+			return { candidate, decision: await decideMedia(vault, candidate) }
 		} catch (error) {
-			issues.push(compareFailedIssue(dataFile.path, link, error))
+			return { candidate, error }
+		}
+	})
+	for (const outcome of outcomes) {
+		const { link, dataFile } = outcome.candidate
+		if ('error' in outcome) {
+			issues.push(compareFailedIssue(dataFile.path, link, outcome.error))
+		} else if (outcome.decision.action === 'send') {
+			resent.push(basename(link))
+			paths.add(dataFile.path)
+		} else if (outcome.decision.action === 'report') {
+			issues.push(mediaDiffersIssue(link, dataFile, outcome.decision.inAnki))
 		}
 	}
 	return { resent, paths, issues }
@@ -138,7 +162,7 @@ export async function compareMedia(
 ): Promise<ScanIssue | null> {
 	try {
 		const name = basename(link)
-		const encoded = await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: name })
+		const encoded = await retrieveFromAnki(link)
 		if (encoded === false) {
 			return { file: path, kind: 'media-differs', error: mediaDiffersMessage(name, false) }
 		}

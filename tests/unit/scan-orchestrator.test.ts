@@ -55,7 +55,10 @@ function makePluginSettings(scanDirs: string[] = []): PluginSettings {
 			'Delete Removed Notes': true,
 			'Allow Note Type Changes': false,
 			'Auto-launch Anki': false,
-			'Confirm Before Sync': false
+			'Confirm Before Sync': false,
+			'Local API': false,
+			'Local API Port': 27180,
+			'Local API Token': ''
 		},
 		IGNORED_FILE_GLOBS: []
 	}
@@ -839,7 +842,8 @@ describe('createScanEnvironment', () => {
 			settings: makePluginSettings(),
 			fieldsDict: {},
 			fileHashes: {},
-			addedMedia: []
+			addedMedia: [],
+			mediaRecords: {}
 		}
 		const committed: Array<{ media: string[]; hashes: FileHashes }> = []
 		const env = createScanEnvironment(
@@ -853,7 +857,7 @@ describe('createScanEnvironment', () => {
 		expect(env.loadState()).toBe(state)
 		expect(env.shouldConfirmSync()).toBe(false)
 		expect(env.openPreviewModal).toBeUndefined()
-		env.commitScanResults(['x.png'], {})
+		env.commitScanResults(['x.png'], {}, {})
 		expect(committed).toEqual([{ media: ['x.png'], hashes: {} }])
 		// Production manager factory over empty input.
 		const manager = env.createManager(env.app, createParsedSettings(), [], {}, [])
@@ -873,7 +877,8 @@ describe('createScanEnvironment', () => {
 			settings: makePluginSettings(),
 			fieldsDict: {},
 			fileHashes: {},
-			addedMedia: []
+			addedMedia: [],
+			mediaRecords: {}
 		}
 		const env = createScanEnvironment(
 			new App(),

@@ -1008,7 +1008,8 @@ describe('formatDryRunSummary', () => {
 			wouldDelete: 0,
 			wouldConvert: 1,
 			decks: [],
-			changes: []
+			changes: [],
+			issues: []
 		}
 		expect(formatDryRunSummary(summary)).toBe(
 			'[Obsidian_to_Anki] dry-run complete: files_changed=2/120 would_add=5 would_update=1 would_delete=0 would_convert=1'

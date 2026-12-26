@@ -8,6 +8,7 @@ import {
 } from '../../src/scan-optimizations'
 import { cloneTemplate } from '../../src/note'
 import { FormatConverter } from '../../src/format'
+import { buildLineOffsets, extractLiveNoteIds, lineAtOffset } from '../../src/file'
 import type { AnkiConnectNote } from '../../src/interfaces/note-interface'
 
 describe('Performance: mtime and size stat cache and backward compatibility', () => {
@@ -118,5 +119,33 @@ describe('Performance: FormatConverter memoization & fast-path', () => {
 		const second = formatter.format(text, false, false)
 
 		expect(first).toBe(second)
+	})
+
+	it('deduplicates repeated embed and link cache entries across calls', () => {
+		const embeds = Array.from({ length: 50 }, () => ({
+			original: '![[pic.png]]',
+			link: 'pic.png',
+			displayText: 'pic.png'
+		}))
+		const formatter = new FormatConverter({ embeds } as any, 'test-vault')
+		expect(formatter.getAndFormatMedias('See ![[pic.png]]')).toBe('See <img src="pic.png" alt="pic.png">')
+		expect(Array.from(formatter.detectedMedia)).toEqual(['pic.png'])
+	})
+})
+
+describe('Performance: O(log L) lineAtOffset and lightweight extractLiveNoteIds', () => {
+	it('matches split-based 1-based line numbering on LF and CRLF inputs', () => {
+		const text = 'line1\r\nline2\nline3\n'
+		const offsets = buildLineOffsets(text)
+		for (let pos = 0; pos <= text.length; pos++) {
+			expect(lineAtOffset(offsets, pos)).toBe(text.slice(0, pos).split('\n').length)
+		}
+	})
+
+	it('fast-skips text without IDs and excludes fenced code blocks and DELETE lines', () => {
+		const emptyRegexp = /DELETE\r?\n(?:<!--)?ID: (\d+)(?:-->)?/g
+		expect(extractLiveNoteIds('no ids here at all', emptyRegexp)).toEqual([])
+		const md = '<!--ID: 1-->\n```\n<!--ID: 2-->\n```\nDELETE\n<!--ID: 3-->\n<!--ID: 4-->'
+		expect(extractLiveNoteIds(md, emptyRegexp)).toEqual([1, 4])
 	})
 })

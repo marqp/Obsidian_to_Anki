@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { AnkiConnectRequest } from '../../src/anki'
-import { createManager, requests2Payload } from './anki-test-helpers'
+import { createManager, mainMultiActions, requests2Payload } from './anki-test-helpers'
 
 describe('Phase 5: updateNoteModel behind opt-in', () => {
 	afterEach(() => {
@@ -33,7 +33,7 @@ describe('Phase 5: updateNoteModel behind opt-in', () => {
 		expect(warnSpy).not.toHaveBeenCalled()
 	})
 
-	it('only warns when the setting is off', async () => {
+	it('only warns and leaves mismatched notes untouched (no updateNote/changeDeck) when the setting is off (ADR 0001)', async () => {
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
 		const { manager, invokeMock } = createManager({
 			supportedActions: ['updateNote', 'updateNoteModel'],
@@ -43,6 +43,10 @@ describe('Phase 5: updateNoteModel behind opt-in', () => {
 		})
 		await manager.requests_1()
 
+		// Mismatched note must not be mutated via updateNote or changeDeck.
+		const updateBatch = mainMultiActions(invokeMock)[4]
+		expect(JSON.stringify(updateBatch)).not.toContain('updateNote')
+		expect(requests2Payload(invokeMock)).not.toContain('changeDeck')
 		expect(requests2Payload(invokeMock)).not.toContain('updateNoteModel')
 		expect(warnSpy.mock.calls.flat().join(' ')).toContain('Allow Note Type Changes')
 	})

@@ -130,11 +130,9 @@ describe('buildNoteInfo', () => {
 })
 
 describe('groupTargetDecks / buildChangeDecks', () => {
-	it('moves every card to the file target for single-deck files', () => {
-		// The lone override deck differs from the file target on purpose:
-		// the `<= 1` fast path must win over the grouped merge.
-		expect(groupTargetDecks(false, 'Default', [1, 2], [{ deck: 'Other', card_ids: [1, 2] }])).toEqual(
-			new Map([['Default', [1, 2]]])
+	it('respects a lone edited note override deck when a file has multiple TARGET DECK lines', () => {
+		expect(groupTargetDecks(false, 'DeckA', [1, 2], [{ deck: 'DeckB', card_ids: [1, 2] }])).toEqual(
+			new Map([['DeckB', [1, 2]]])
 		)
 	})
 

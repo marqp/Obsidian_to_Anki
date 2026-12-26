@@ -106,10 +106,19 @@ function decodeCodeEntities(text: string): string {
 					numeric.startsWith('x') || numeric.startsWith('X')
 						? parseInt(numeric.slice(1), 16)
 						: parseInt(numeric, 10)
+				if (Number.isNaN(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+					return entity
+				}
 				return String.fromCodePoint(codePoint)
 			}
 		}
 	})
+}
+
+const PLAIN_TEXT_LANGS = new Set(['plaintext', 'text', 'txt', 'nohighlight'])
+
+function escapeCodeHtml(text: string): string {
+	return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
 /**
@@ -142,6 +151,10 @@ export function codeHighlightExtension(): {
 			left = left.slice(0, attrIndex) + 'hljs ' + left.slice(attrIndex)
 		} else {
 			left = left.slice(0, -1) + ' class="hljs">'
+		}
+
+		if (lang && PLAIN_TEXT_LANGS.has(lang.toLowerCase())) {
+			return left + escapeCodeHtml(match) + right
 		}
 
 		if (lang && hljs.getLanguage(lang)) {

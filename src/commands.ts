@@ -25,7 +25,8 @@ export async function openNoteInAnki(deps: NoteOpenerDeps, editor: Editor, mode:
 		} else {
 			await deps.invoke('guiEditNote', { note: noteId })
 		}
-	} catch {
+	} catch (error) {
+		console.error('[Obsidian_to_Anki] failed to open note in Anki:', error)
 		deps.notify("Couldn't connect to Anki! Check console for error message.")
 	}
 }

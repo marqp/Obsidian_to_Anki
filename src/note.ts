@@ -11,9 +11,12 @@ import { occlusionProblem } from './occlusion'
 
 const TAG_PREFIX: string = 'Tags: '
 export const TAG_SEP: string = ' '
-export const ID_REGEXP_STR: string = String.raw`\n?(?:<!--)?(?:ID: (\d+).*)`
-export const TAG_REGEXP_STR: string = String.raw`(Tags: .*)`
-const OBS_TAG_REGEXP: RegExp = /(?<=^|[\t ])#([\p{L}\p{N}\p{Emoji}\p{M}_/-]+)/gu
+export const ID_REGEXP_STR: string = String.raw`(?:\r?\n)?(?:<!--)?(?:ID: (\d+)[^\r\n]*)`
+export const TAG_REGEXP_STR: string = String.raw`(Tags: [^\r\n]*)`
+// Matches valid Obsidian #tags (must contain at least one letter, emoji, underscore,
+// or hyphen — never bare `##` or `#1`) while skipping <pre>, <code>, and HTML tags (ADR 0004).
+const OBS_TAG_SCAN_REGEXP: RegExp =
+	/(<pre\b[\s\S]*?<\/pre>|<code\b[\s\S]*?<\/code>|<[^>]+>)|(?<=^|[\t \n>])#((?=[\p{L}\p{N}\p{Extended_Pictographic}\p{M}_/-]*[\p{L}\p{Extended_Pictographic}_-])[\p{L}\p{N}\p{Extended_Pictographic}\p{M}_/-]+)/gu
 
 const ANKI_CLOZE_REGEXP: RegExp = /{{c\d+::[\s\S]+?}}/
 
@@ -117,10 +120,18 @@ export function buildAnkiNote(params: BuildAnkiNoteParams): ParsedNote {
 	const finalTags = [...tags]
 	if (data.add_obs_tags) {
 		for (const [key, value] of Object.entries(template.fields)) {
-			for (const match of value.matchAll(OBS_TAG_REGEXP)) {
-				finalTags.push(match[1])
-			}
-			template.fields[key] = value.replace(OBS_TAG_REGEXP, '')
+			template.fields[key] = value.replace(
+				OBS_TAG_SCAN_REGEXP,
+				(whole, skipped: string | undefined, tag: string | undefined) => {
+					if (skipped !== undefined) {
+						return whole
+					}
+					if (tag !== undefined) {
+						finalTags.push(tag)
+					}
+					return ''
+				}
+			)
 		}
 	}
 	template.tags.push(...finalTags)
@@ -209,7 +220,7 @@ export abstract class AbstractNote {
 
 export class Note extends AbstractNote {
 	getSplitText(): string[] {
-		return this.text.split('\n')
+		return this.text.split(/\r?\n/)
 	}
 
 	getIdentifier(): number | null {
@@ -334,6 +345,7 @@ export class RegexNote {
 	curly_cloze: boolean
 	highlights_to_cloze: boolean
 	formatter: FormatConverter
+	no_note_type: boolean
 
 	constructor(
 		match: RegExpMatchArray,
@@ -351,13 +363,17 @@ export class RegexNote {
 		// asserting on an element the regex contract guarantees.
 		this.identifier = id ? parseInt(this.match.pop() ?? '') : null
 		this.tags = tags ? (this.match.pop() ?? '').slice(TAG_PREFIX.length).split(TAG_SEP) : []
-		this.field_names = fields_dict[note_type]
+		this.no_note_type = !Object.prototype.hasOwnProperty.call(fields_dict, note_type)
+		this.field_names = this.no_note_type ? [] : fields_dict[note_type]
 		this.curly_cloze = curly_cloze
 		this.formatter = formatter
 		this.highlights_to_cloze = highlights_to_cloze
 	}
 
 	getFields(): Record<string, string> {
+		if (this.no_note_type) {
+			return {}
+		}
 		const fields: Record<string, string> = {}
 		for (const field of this.field_names) {
 			fields[field] = ''
@@ -379,7 +395,7 @@ export class RegexNote {
 		return buildAnkiNote({
 			template: data.template,
 			modelName: this.note_type,
-			fields: this.getFields(),
+			fields: this.no_note_type ? {} : this.getFields(),
 			tags: this.tags,
 			identifier: this.identifier,
 			deck,
@@ -387,7 +403,8 @@ export class RegexNote {
 			context,
 			frozenFieldsDict: frozen_fields_dict,
 			data,
-			formatter: this.formatter
+			formatter: this.formatter,
+			noNoteType: this.no_note_type
 		})
 	}
 }

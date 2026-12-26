@@ -54,12 +54,56 @@ export class FormatConverter {
 	detectedMedia: Set<string>
 	private memoCache: Map<string, string>
 	private clozeUnsetNum: number = 1
+	private cachedEmbedsSource?: CachedMetadata['embeds']
+	private uniqueEmbeds: NonNullable<CachedMetadata['embeds']> = []
+	private cachedLinksSource?: CachedMetadata['links']
+	private uniqueLinks: NonNullable<CachedMetadata['links']> = []
 
 	constructor(file_cache: CachedMetadata, vault_name: string) {
 		this.vault_name = vault_name
 		this.file_cache = file_cache
 		this.detectedMedia = new Set()
 		this.memoCache = new Map()
+	}
+
+	private getUniqueEmbeds(): NonNullable<CachedMetadata['embeds']> {
+		const raw = this.file_cache.embeds
+		if (!raw) {
+			return []
+		}
+		if (raw !== this.cachedEmbedsSource) {
+			this.cachedEmbedsSource = raw
+			const seen = new Set<string>()
+			const deduped: NonNullable<CachedMetadata['embeds']> = []
+			for (const embed of raw) {
+				if (!seen.has(embed.original)) {
+					seen.add(embed.original)
+					deduped.push(embed)
+				}
+			}
+			this.uniqueEmbeds = deduped
+		}
+		return this.uniqueEmbeds
+	}
+
+	private getUniqueLinks(): NonNullable<CachedMetadata['links']> {
+		const raw = this.file_cache.links
+		if (!raw) {
+			return []
+		}
+		if (raw !== this.cachedLinksSource) {
+			this.cachedLinksSource = raw
+			const seen = new Set<string>()
+			const deduped: NonNullable<CachedMetadata['links']> = []
+			for (const link of raw) {
+				if (!seen.has(link.original)) {
+					seen.add(link.original)
+					deduped.push(link)
+				}
+			}
+			this.uniqueLinks = deduped
+		}
+		return this.uniqueLinks
 	}
 
 	getUrlFromLink(link: string): string {
@@ -80,11 +124,15 @@ export class FormatConverter {
 			const pathSegments: string[] = decodedPathWithExtension.split('/')
 			const filenameWithExtension: string | undefined = pathSegments.pop()?.trim()
 			if (filenameWithExtension) {
-				mdFilename = (filenameWithExtension.split('.')[0] ?? '').trim()
+				const dot = filenameWithExtension.lastIndexOf('.')
+				mdFilename = (dot > 0 ? filenameWithExtension.slice(0, dot) : filenameWithExtension).trim()
 			}
 		}
-		note.fields[field] +=
-			'<br><a href="' + url + `" class="obsidian-link">Obsidian${mdFilename ? ' - ' + mdFilename : ''}</a>`
+		note.fields[field] =
+			(note.fields[field] ?? '') +
+			'<br><a href="' +
+			url +
+			`" class="obsidian-link">Obsidian${mdFilename ? ' - ' + escapeHtml(mdFilename) : ''}</a>`
 	}
 
 	format_note_with_frozen_fields(
@@ -102,7 +150,41 @@ export class FormatConverter {
 	}
 
 	obsidian_to_anki_math(note_text: string): string {
-		return note_text.replace(c.OBS_DISPLAY_MATH_REGEXP, '\\[$1\\]').replace(c.OBS_INLINE_MATH_REGEXP, '\\($1\\)')
+		return note_text
+			.replace(c.OBS_DISPLAY_MATH_REGEXP, '\\[$1\\]')
+			.replace(c.OBS_INLINE_MATH_REGEXP, (match, content: string) =>
+				// Two prices around some code (`US$5, CODE, US$6`) are not a formula.
+				content.includes(INLINE_CODE_REPLACE) || content.includes(DISPLAY_CODE_REPLACE)
+					? match
+					: `\\(${content}\\)`
+			)
+	}
+
+	/**
+	 * Puts back code masked inside a formula, where backticks belong to the LaTeX,
+	 * and drops it from the lists: decensor() pairs masks and code by position, and
+	 * the formula is about to be masked as a whole.
+	 */
+	private restoreCodeInMath(text: string, codeMasks: ReadonlyArray<[string, string[]]>): string {
+		for (const [mask, matches] of codeMasks) {
+			if (matches.length === 0) {
+				continue
+			}
+			const restored = new Set<number>()
+			text = text.replace(ANKI_MATH_REGEXP, (math, _display, _inline, offset: number, whole: string) => {
+				if (!math.includes(mask)) {
+					return math
+				}
+				let index = whole.slice(0, offset).split(mask).length - 1
+				return math.replaceAll(mask, () => {
+					restored.add(index)
+					return matches[index++] ?? mask
+				})
+			})
+			const kept = matches.filter((_, index) => !restored.has(index))
+			matches.splice(0, matches.length, ...kept)
+		}
+		return text
 	}
 
 	cloze_repl(_1: string, match_id: string, match_content: string): string {
@@ -134,21 +216,23 @@ export class FormatConverter {
 		if (!note_text.includes('![[')) {
 			return note_text
 		}
-		for (const embed of this.file_cache.embeds) {
+		for (const embed of this.getUniqueEmbeds()) {
 			if (note_text.includes(embed.original)) {
-				this.detectedMedia.add(embed.link)
 				const ext = extname(embed.link).toLowerCase()
 				if (AUDIO_EXTS.includes(ext)) {
+					this.detectedMedia.add(embed.link)
 					note_text = note_text.replaceAll(embed.original, '[sound:' + basename(embed.link) + ']')
 				} else if (IMAGE_EXTS.includes(ext)) {
+					this.detectedMedia.add(embed.link)
 					// `![[a.png|300]]` is Obsidian's size syntax: the number is a width, not a caption.
-					const name = basename(embed.link)
-					const isWidth = /^\d+$/.test(embed.displayText ?? '')
+					const name = escapeHtml(basename(embed.link))
+					const displayText = embed.displayText ?? ''
+					const isWidth = /^\d+$/.test(displayText)
 					note_text = note_text.replaceAll(
 						embed.original,
 						isWidth
-							? `<img src="${name}" alt="${name}" width="${embed.displayText}">`
-							: '<img src="' + name + '" alt="' + embed.displayText + '">'
+							? `<img src="${name}" alt="${name}" width="${displayText}">`
+							: '<img src="' + name + '" alt="' + escapeHtml(displayText) + '">'
 					)
 				} else {
 					console.warn('Unsupported extension: ', ext)
@@ -166,11 +250,15 @@ export class FormatConverter {
 		if (!note_text.includes('[[')) {
 			return note_text
 		}
-		for (const link of this.file_cache.links) {
+		for (const link of this.getUniqueLinks()) {
 			if (note_text.includes(link.original)) {
 				note_text = note_text.replaceAll(
 					link.original,
-					'<a href="' + this.getUrlFromLink(link.link) + '">' + link.displayText + '</a>'
+					'<a href="' +
+						this.getUrlFromLink(link.link) +
+						'">' +
+						escapeHtml(link.displayText ?? link.link) +
+						'</a>'
 				)
 			}
 		}
@@ -230,37 +318,71 @@ export class FormatConverter {
 			return cached
 		}
 
-		let formatted = this.obsidian_to_anki_math(note_text)
-		//Extract the parts that are anki math
-		const add_highlight_css: boolean = formatted.match(c.OBS_DISPLAY_CODE_REGEXP) ? true : false
-		const [formattedAfterMath, math_matches] = this.censor(formatted, ANKI_MATH_REGEXP, MATH_REPLACE)
-		const [formattedAfterDisplay, display_code_matches] = this.censor(
-			formattedAfterMath,
-			c.OBS_DISPLAY_CODE_REGEXP,
-			DISPLAY_CODE_REPLACE
-		)
-		const [formattedAfterInline, inline_code_matches] = this.censor(
-			formattedAfterDisplay,
-			c.OBS_CODE_REGEXP,
-			INLINE_CODE_REPLACE
-		)
-		formatted = formattedAfterInline
+		// Censor code blocks and inline code BEFORE converting `$...$` math (ADR 0004),
+		// so shell/JS/PHP variables like `$HOME/$USER` inside code are never rewritten.
+		const [formattedAfterDisplay, display_code_matches] = note_text.includes('```')
+			? this.censor(note_text, c.OBS_DISPLAY_CODE_REGEXP, DISPLAY_CODE_REPLACE)
+			: [note_text, []]
+		const add_highlight_css: boolean = display_code_matches.length > 0
+		const [formattedAfterInline, inline_code_matches] = formattedAfterDisplay.includes('`')
+			? this.censor(formattedAfterDisplay, c.OBS_CODE_REGEXP, INLINE_CODE_REPLACE)
+			: [formattedAfterDisplay, []]
+		const codeMasks: Array<[string, string[]]> = [
+			[DISPLAY_CODE_REPLACE, display_code_matches],
+			[INLINE_CODE_REPLACE, inline_code_matches]
+		]
+		let formatted = formattedAfterInline.includes('$')
+			? this.obsidian_to_anki_math(formattedAfterInline)
+			: formattedAfterInline
+		// Indexed sentinel placeholders shield math from Showdown (including
+		// simplifiedAutoLink duplicating a URL token into href + text).
+		let mathSentinel = MATH_REPLACE
+		while (formatted.includes(mathSentinel)) {
+			mathSentinel += 'X'
+		}
+		const math_matches: string[] = []
+		if (formatted.includes('\\')) {
+			formatted = this.restoreCodeInMath(formatted, codeMasks)
+			formatted = formatted.replace(ANKI_MATH_REGEXP, (match) => {
+				const idx = math_matches.length
+				math_matches.push(match)
+				// No underscore next to the text: Showdown would read `_` as emphasis.
+				return `${mathSentinel}${idx}E`
+			})
+		}
 		if (cloze) {
-			if (highlights_to_cloze) {
+			if (highlights_to_cloze && formatted.includes('==')) {
 				formatted = formatted.replace(HIGHLIGHT_REGEXP, '{$1}')
 			}
-			formatted = this.curly_to_cloze(formatted)
+			if (formatted.includes('{')) {
+				formatted = this.curly_to_cloze(formatted)
+			}
+		}
+		// Highlights run BEFORE media/link HTML injection so `==` in filenames/URLs stays intact.
+		if (formatted.includes('==')) {
+			formatted = formatted.replace(HIGHLIGHT_REGEXP, String.raw`<mark>$1</mark>`)
 		}
 		formatted = this.getAndFormatMedias(formatted)
 		formatted = this.formatLinks(formatted)
-		//Special for formatting highlights now, but want to avoid any == in code
-		formatted = formatted.replace(HIGHLIGHT_REGEXP, String.raw`<mark>$1</mark>`)
-		formatted = this.decensor(formatted, DISPLAY_CODE_REPLACE, display_code_matches, false)
-		formatted = this.decensor(formatted, INLINE_CODE_REPLACE, inline_code_matches, false)
+		if (display_code_matches.length > 0) {
+			formatted = this.decensor(formatted, DISPLAY_CODE_REPLACE, display_code_matches, false)
+		}
+		if (inline_code_matches.length > 0) {
+			formatted = this.decensor(formatted, INLINE_CODE_REPLACE, inline_code_matches, false)
+		}
 		formatted = converter.makeHtml(formatted)
-		formatted = this.decensor(formatted, MATH_REPLACE, math_matches, true).trim()
-		// Remove unnecessary paragraph tag
-		if (formatted.startsWith(PARA_OPEN) && formatted.endsWith(PARA_CLOSE)) {
+		if (math_matches.length > 0) {
+			formatted = formatted.replace(new RegExp(`${mathSentinel}(\\d+)E`, 'g'), (_whole, idx: string) =>
+				escapeHtml(math_matches[Number(idx)] ?? '')
+			)
+		}
+		formatted = formatted.trim()
+		// Remove unnecessary outer <p>...</p> only when the entire field is a single paragraph (ADR 0004).
+		if (
+			formatted.startsWith(PARA_OPEN) &&
+			formatted.endsWith(PARA_CLOSE) &&
+			!formatted.slice(PARA_OPEN.length, -1 * PARA_CLOSE.length).includes(PARA_CLOSE)
+		) {
 			formatted = formatted.slice(PARA_OPEN.length, -1 * PARA_CLOSE.length)
 		}
 		if (add_highlight_css) {

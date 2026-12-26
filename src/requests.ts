@@ -69,11 +69,12 @@ export function buildDeleteNotes(noteIds: number[]): AnkiConnect.AnkiConnectRequ
 export function buildNoteUpdates(
 	edits: AnkiConnectNoteAndID[],
 	useUpdateNote: boolean,
-	tagsFor: (parsed: AnkiConnectNoteAndID) => string[]
+	tagsFor: (parsed: AnkiConnectNoteAndID) => string[],
+	skipIds?: ReadonlySet<number>
 ): AnkiConnect.AnkiConnectRequest {
 	const actions: AnkiConnect.AnkiConnectRequest[] = []
 	for (const parsed of edits) {
-		if (parsed.identifier == null) {
+		if (parsed.identifier == null || skipIds?.has(parsed.identifier)) {
 			continue
 		}
 		if (useUpdateNote) {
@@ -112,13 +113,18 @@ export function groupTargetDecks(
 	cardIds: number[],
 	noteEditDeckMap: DeckGroupInput[]
 ): Map<string, number[]> {
-	if (frontmatterHasDeck || noteEditDeckMap.length <= 1) {
+	if (frontmatterHasDeck || noteEditDeckMap.length === 0) {
 		return new Map([[targetDeck, [...cardIds]]])
 	}
 	const byDeck = new Map<string, number[]>()
 	for (const group of noteEditDeckMap) {
 		if (group.card_ids.length > 0) {
-			byDeck.set(group.deck, [...(byDeck.get(group.deck) ?? []), ...group.card_ids])
+			let list = byDeck.get(group.deck)
+			if (!list) {
+				list = []
+				byDeck.set(group.deck, list)
+			}
+			list.push(...group.card_ids)
 		}
 	}
 	return byDeck
@@ -139,11 +145,12 @@ export function buildChangeDecks(grouped: Map<string, number[]>): AnkiConnect.An
 
 export function buildUpdateTags(
 	edits: AnkiConnectNoteAndID[],
-	joinTags: (parsed: AnkiConnectNoteAndID) => string
+	joinTags: (parsed: AnkiConnectNoteAndID) => string,
+	skipIds?: ReadonlySet<number>
 ): AnkiConnect.AnkiConnectRequest {
 	const actions: AnkiConnect.AnkiConnectRequest[] = []
 	for (const parsed of edits) {
-		if (parsed.identifier == null) {
+		if (parsed.identifier == null || skipIds?.has(parsed.identifier)) {
 			continue
 		}
 		actions.push(AnkiConnect.updateNoteTags(parsed.identifier, joinTags(parsed).split(' ')))

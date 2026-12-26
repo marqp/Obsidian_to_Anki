@@ -265,4 +265,58 @@ describe('parse_requests_1: named batch + ScanIssue collection', () => {
 		expect(manager.ownFiles[0].note_ids).toEqual([])
 		expect(manager.scanIssues).toEqual([])
 	})
+
+	it('survives a null media sub-batch result and {} deleted-note stubs without aborting ID writes', async () => {
+		const data = createParsedSettings()
+		const manager = new FileManager(testApp(), data, [], {}, [])
+		const file = new AllFile(
+			'START\nBasic\nFront: Q\nBack: A\nEND\n',
+			'note.md',
+			'',
+			createFileData(data, 'Default', []),
+			{} as CachedMetadata
+		)
+		file.scanFile()
+		file.notes_to_edit = [
+			{
+				identifier: 99,
+				note: {
+					deckName: 'Default',
+					modelName: 'Basic',
+					fields: {},
+					options: { allowDuplicate: true },
+					tags: []
+				}
+			}
+		]
+		manager.ownFiles = [file]
+		manager.files = [{ path: 'note.md', stat: { mtime: 1, size: 1 } } as never]
+		AnkiConnect.setTransport({
+			invoke: vi.fn(async (action: string) => {
+				if (action === 'apiReflect') {
+					return { scopes: ['actions'], actions: [] }
+				}
+				if (action === 'findNotes') {
+					return []
+				}
+				return [
+					{ error: null, result: [] },
+					{ error: null, result: [{ error: null, result: [{ result: 555, error: null }] }] },
+					{ error: null, result: [{ error: null, result: [{}] }] },
+					{ error: null, result: [] },
+					{ error: null, result: [{ error: null, result: [] }] },
+					{ error: null, result: [{ error: null, result: null }] },
+					{ error: 'media sub-batch failed', result: null }
+				]
+			})
+		})
+
+		await manager.requests_1()
+
+		expect(file.note_ids).toEqual([555])
+		expect(file.file).toContain('ID: 555')
+		expect(manager.scanIssues).toContainEqual(
+			expect.objectContaining({ file: '', kind: 'media', error: 'media sub-batch failed' })
+		)
+	})
 })
