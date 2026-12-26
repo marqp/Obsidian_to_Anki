@@ -439,4 +439,50 @@ describe('applyImport', () => {
 		expect(vault.createNote).not.toHaveBeenCalled()
 		expect(vi.mocked(vault.createAttachment).mock.calls.map(([name]) => name)).toEqual(['b.png'])
 	})
+
+	it('copies [sound:...] audio embeds and skips getMediaFilesNames when no media is cited', async () => {
+		const notes = [basic(1, 'q', '[sound:audio.mp3]', ['Bio'])]
+		const { vault } = setup(notes, { 'audio.mp3': png })
+		const res = await applyImport(new Set(), options, vault, 'deck:Med')
+		expect(res.blocked).toEqual([])
+		expect(res.imagesCopied).toBe(1)
+		expect(vi.mocked(vault.createNote).mock.calls[0][1]).toContain('![[audio.mp3]]')
+
+		const { invoke: invokeNoMedia, vault: vaultNoMedia } = setup([basic(2, 'plain', 'text', ['Bio'])])
+		await applyImport(new Set(), options, vaultNoMedia, 'deck:Med')
+		expect(invokeNoMedia).not.toHaveBeenCalledWith('getMediaFilesNames', expect.anything())
+	})
+
+	it('respects custom Begin/End/Target Deck syntax, idComments=false, safeName dot stripping, and width=% cosmetic count', () => {
+		const customSettings = createParsedSettings({
+			fields_dict: settings.fields_dict,
+			curly_cloze: true,
+			highlights_to_cloze: true,
+			add_obs_tags: true,
+			NOTE_REGEXP: /^BEGIN[ ]*\r?\n([\s\S]*?\r?\n)FINISH[ ]*/gm,
+			DECK_REGEXP: /^DECK LINE(?:\r?\n|: )(.*)/m,
+			comment: false
+		})
+		const customOptions: ImportOptions = {
+			...options,
+			beginNote: 'BEGIN',
+			endNote: 'FINISH',
+			targetDeckLine: 'DECK LINE',
+			idComments: false,
+			dataFor: (deck) => createFileData(customSettings, deck, [])
+		}
+		const result = buildImportPlan(
+			[basic(1, 'q', "<img src='a&amp;b.png' width='50%'>", ['..'])],
+			new Map([[2, 'Med']]),
+			customOptions
+		)
+		expect(result.refused).toEqual([])
+		expect(result.images).toEqual(['a&b.png'])
+		expect(result.cosmeticChanges.imageWidth).toBe(1)
+		expect(result.files[0].path).toBe('Cards/Importados/Sem tag.md')
+		expect(result.files[0].text).toContain('DECK LINE: Med\n')
+		expect(result.files[0].text).toContain('BEGIN\nBasic')
+		expect(result.files[0].text).toContain('ID: 1\nFINISH')
+		expect(result.files[0].text).not.toContain('<!--ID: 1-->')
+	})
 })

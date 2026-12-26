@@ -22,7 +22,7 @@ const STYLE_TAGS: Readonly<Record<string, Style>> = {
 
 /** Tags that only separate lines. */
 const BLOCK_TAGS: ReadonlySet<string> = new Set(['div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'])
-const IGNORED_TAGS: ReadonlySet<string> = new Set(['span', 'font', 'meta', 'link', 'style'])
+const IGNORED_TAGS: ReadonlySet<string> = new Set(['span', 'font', 'meta', 'link'])
 
 interface TextRun {
 	kind: 'text'
@@ -69,7 +69,7 @@ function decodeEntities(text: string): string {
 		if (code.startsWith('#')) {
 			const isHex = code[1] === 'x' || code[1] === 'X'
 			const value = parseInt(code.slice(isHex ? 2 : 1), isHex ? 16 : 10)
-			return Number.isNaN(value) ? whole : String.fromCodePoint(value)
+			return Number.isNaN(value) || value < 0 || value > 0x10ffff ? whole : String.fromCodePoint(value)
 		}
 		return NAMED_ENTITIES[code.toLowerCase()] ?? whole
 	})
@@ -176,7 +176,9 @@ function readHtml(html: string): ReadResult {
 			continue
 		}
 		const closing = match[1] === '/'
-		const attributes = match[3] ?? ''
+		const rawAttributes = match[3] ?? ''
+		const selfClosing = !closing && /\/\s*$/.test(rawAttributes)
+		const attributes = selfClosing ? rawAttributes.replace(/\/\s*$/, '') : rawAttributes
 		if (tag === 'br') {
 			lineBreak()
 		} else if (tag === 'img') {
@@ -208,6 +210,10 @@ function readHtml(html: string): ReadResult {
 			const at = open.map((entry) => entry.tag).lastIndexOf(tag)
 			if (at >= 0) {
 				open.splice(at, 1)
+			}
+		} else if (selfClosing) {
+			if (STYLE_TAGS[tag] === undefined && !IGNORED_TAGS.has(tag) && tag !== 'a') {
+				unsupported.add(tag)
 			}
 		} else {
 			const named = STYLE_TAGS[tag]
@@ -322,7 +328,7 @@ function isSelfLink(href: string, text: string): boolean {
 	return bare(href) === bare(text.trim())
 }
 
-const MATH = /\\\(([\s\S]*?)\\\)|\\\[([\s\S]*?)\\\]/g
+const MATH_OR_SOUND = /\\\(([\s\S]*?)\\\)|\\\[([\s\S]*?)\\\]|\[sound:([^\]\r\n]+)\]/g
 
 function escapePlain(text: string): string {
 	return text
@@ -335,17 +341,22 @@ function escapePlain(text: string): string {
 		.replace(/\[(?=[^\]]*\]\()/g, '\\[')
 		.replace(/(^|\s)#/g, '$1&#35;')
 		.replace(/\$/g, '&#36;')
+		.replace(/==/g, '&#61;=')
 		.replace(/(?<!\{)\{(?!\{)/g, '&#123;')
 		.replace(/(?<!\})\}(?!\})/g, '&#125;')
 }
 
-/** Escapes what means something to Showdown or the plugin; math becomes Obsidian's `$`. */
+/** Escapes what means something to Showdown or the plugin; math becomes Obsidian's `$`, audio becomes `![[...]]`. */
 function escapeText(text: string): string {
 	let out = ''
 	let cursor = 0
-	for (const match of text.matchAll(MATH)) {
+	for (const match of text.matchAll(MATH_OR_SOUND)) {
 		out += escapePlain(text.slice(cursor, match.index))
-		out += match[1] === undefined ? `$$${(match[2] ?? '').trim()}$$` : `$${match[1].trim()}$`
+		if (match[3] !== undefined) {
+			out += `![[${match[3]}]]`
+		} else {
+			out += match[1] === undefined ? `$$${(match[2] ?? '').trim()}$$` : `$${match[1].trim()}$`
+		}
 		cursor = match.index + match[0].length
 	}
 	return out + escapePlain(text.slice(cursor))
@@ -363,8 +374,8 @@ function imageMarkdown(run: ImageRun): string {
 	if (/^[a-z][a-z\d+.-]*:/i.test(run.src)) {
 		// Obsidian has a size syntax for embeds only, so a sized web image stays as HTML.
 		return run.width === undefined
-			? `![](${run.src})`
-			: `<img src="${run.src.replace(/&/g, '&amp;')}" width="${run.width}">`
+			? `![](${run.src.replace(/\)/g, '%29')})`
+			: `<img src="${run.src.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" width="${run.width}">`
 	}
 	return run.width === undefined ? `![[${run.src}]]` : `![[${run.src}|${run.width}]]`
 }
@@ -379,7 +390,7 @@ function styledText(run: TextRun, useTags: boolean): string {
 	}
 	let text = escapeText(body)
 	if (run.href !== undefined) {
-		text = `[${text}](${run.href})`
+		text = `[${text}](${run.href.replace(/\)/g, '%29')})`
 	}
 	for (const style of [...STYLE_ORDER].reverse()) {
 		if (run.styles.includes(style)) {
@@ -434,12 +445,20 @@ export function htmlToMarkdown(html: string): ConvertedField {
 	return { markdown, unsupported }
 }
 
-/** Lines the block parser would read as structure: their first letter becomes an entity. */
+/** Lines the block parser would read as structure: their first code point becomes an entity. */
 export function protectLineStarts(markdown: string, reserved: readonly string[]): string {
 	return markdown
 		.split('\n')
-		.map((line) =>
-			reserved.some((word) => line.startsWith(word)) ? `&#${line.codePointAt(0)};${line.slice(1)}` : line
-		)
+		.map((line) => {
+			if (!reserved.some((word) => line.startsWith(word))) {
+				return line
+			}
+			const cp = line.codePointAt(0)
+			if (cp === undefined) {
+				return line
+			}
+			const first = String.fromCodePoint(cp)
+			return `&#${cp};${line.slice(first.length)}`
+		})
 		.join('\n')
 }

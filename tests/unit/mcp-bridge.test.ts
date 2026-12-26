@@ -347,13 +347,74 @@ describe('failure handling', () => {
 		const result = await callTool(handlerWith(fetchImpl as never), 'anki_status')
 		expect(result.content[0].text).toContain('502')
 	})
+
+	it('fails closed on non-JSON 200 OK responses and falls back to default URL on empty OBSIDIAN_ANKI_URL', async () => {
+		const fetchImpl = vi.fn(async () => ({
+			ok: true,
+			status: 200,
+			json: async () => {
+				throw new Error('unexpected token <')
+			}
+		}))
+		const res = await callTool(handlerWith(fetchImpl as never), 'anki_status')
+		expect(res.isError).toBe(true)
+		expect(res.content[0].text).toContain('non-JSON')
+		expect(resolveBaseUrl('')).toBe('http://127.0.0.1:27180')
+	})
+
+	it('uses redirect:error, omits structuredContent on 2024-11-05, and ignores non-string method safely', async () => {
+		const calls: Call[] = []
+		const handle = handlerWith(
+			fakeFetch(200, { apiVersion: EXPECTED_API_VERSION, anki: { status: 'ready' } }, calls)
+		)
+		await handle({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2024-11-05' } })
+		const reply = (await handle({
+			jsonrpc: '2.0',
+			id: 1,
+			method: 'tools/call',
+			params: { name: 'anki_status', arguments: {} }
+		})) as { result: Record<string, unknown> }
+		expect(calls[0].init.redirect).toBe('error')
+		expect('structuredContent' in reply.result).toBe(false)
+
+		const badMethod = (await handle({ jsonrpc: '2.0', id: 2, method: 123 as never })) as {
+			error: { code: number }
+		}
+		expect(badMethod.error.code).toBe(-32600)
+	})
+
+	it('aborts an in-flight tool call on notifications/cancelled', async () => {
+		let capturedSignal: AbortSignal | undefined
+		const fetchImpl = vi.fn(
+			(_url: string, init: RequestInit) =>
+				new Promise((_resolve, reject) => {
+					capturedSignal = init.signal ?? undefined
+					init.signal?.addEventListener('abort', () =>
+						reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+					)
+				})
+		)
+		const handle = handlerWith(fetchImpl as never)
+		const pending = handle({
+			jsonrpc: '2.0',
+			id: 42,
+			method: 'tools/call',
+			params: { name: 'anki_status', arguments: {} }
+		})
+		await Promise.resolve()
+		await handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 42 } })
+		const reply = (await pending) as { result: { isError: boolean; content: Array<{ text: string }> } }
+		expect(capturedSignal?.aborted).toBe(true)
+		expect(reply.result.isError).toBe(true)
+		expect(reply.result.content[0].text).toContain('cancelled')
+	})
 })
 
 describe('stdio transport', () => {
 	it('answers newline-delimited requests, skips notifications and reports parse errors', async () => {
 		const input = new PassThrough()
 		const output = new PassThrough()
-		runStdio(handlerWith(fakeFetch(200, {})), input, output)
+		runStdio(handlerWith(fakeFetch(200, {})), input as never, output as never)
 		const received = new Promise<string[]>((resolve) => {
 			let data = ''
 			output.on('data', (chunk) => {

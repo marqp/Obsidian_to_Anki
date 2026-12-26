@@ -68,7 +68,10 @@ describe('createProgressNotice', () => {
 		expect(button.disabled).toBe(true)
 	})
 
-	it('close is safe when nothing was shown', () => {
-		expect(() => createProgressNotice().close()).not.toThrow()
+	it('close is safe when nothing was shown and blocks late progress notices', () => {
+		const handle = createProgressNotice()
+		expect(() => handle.close()).not.toThrow()
+		handle.control.onProgress?.({ done: 50, total: 100, phase: 'scan' })
+		expect(createdNotices).toEqual([])
 	})
 })

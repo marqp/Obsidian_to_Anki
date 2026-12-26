@@ -284,3 +284,21 @@ describe('collectionMetadata', () => {
 		expect(invoke).not.toHaveBeenCalledWith('modelFieldNames', { modelName: 'Basic' })
 	})
 })
+
+describe('hardening (stubs & HTML decoding)', () => {
+	it('ignores empty {} card stubs returned by AnkiConnect cardsInfo in difficultCards', async () => {
+		daemon({
+			findCards: [10, 20],
+			cardsInfo: [{}, card(20, { lapses: 5 })],
+			notesInfo: [note(2)],
+			getReviewsOfCards: {}
+		})
+		const result = await difficultCards({ minLapses: 4, limit: 10, includeSuspended: false, raw: false }, noSource)
+		expect(result.cards).toHaveLength(1)
+		expect(result.cards[0].cardId).toBe(20)
+	})
+
+	it('extracts single-quoted <img> and decodes numeric entities in fieldText', () => {
+		expect(fieldText("<img src='pic.png'> &#65; &#x42; &apos;ok&apos;")).toBe("[image: pic.png] A B 'ok'")
+	})
+})

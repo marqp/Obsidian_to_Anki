@@ -1,7 +1,8 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { spawn } from 'child_process'
 import path from 'path'
-import { LocalApiServer, generateToken, type ApiHandlers } from '../../src/api-server'
+import { API_VERSION, LocalApiServer, generateToken, type ApiHandlers } from '../../src/api-server'
+import { EXPECTED_API_VERSION } from '../../mcp/obsidian-anki-mcp.mjs'
 import type { ScanReport } from '../../src/scan-orchestrator'
 
 const SCRIPT = path.resolve(__dirname, '../../mcp/obsidian-anki-mcp.mjs')
@@ -16,6 +17,7 @@ function report(overrides: Partial<ScanReport> = {}): ScanReport {
 		updated: 0,
 		deleted: 0,
 		converted: 0,
+		resentMedia: [],
 		issues: [],
 		...overrides
 	}
@@ -59,6 +61,10 @@ function talkToMcp(env: Record<string, string>, requests: unknown[], count: numb
 }
 
 describe('MCP bridge against the real local API', () => {
+	it('pins API_VERSION to the MCP bridge EXPECTED_API_VERSION contract', () => {
+		expect(API_VERSION).toBe(EXPECTED_API_VERSION)
+	})
+
 	it('runs initialize -> tools/call -> plugin handler -> structured report', async () => {
 		const handlers: ApiHandlers = {
 			status: vi.fn(async () => ({ status: 'ready' as const, message: 'ok', version: 6 })),
@@ -73,7 +79,10 @@ describe('MCP bridge against the real local API', () => {
 			searchNotes: vi.fn(),
 			getNotes: vi.fn(),
 			studyOverview: vi.fn(),
-			difficultCards: vi.fn()
+			difficultCards: vi.fn(),
+			importPreview: vi.fn(),
+			importApply: vi.fn(),
+			occlusionPull: vi.fn()
 		}
 		const token = generateToken()
 		server = new LocalApiServer({ port: 0, token, handlers })
@@ -115,6 +124,8 @@ describe('MCP bridge against the real local API', () => {
 				status: vi.fn(),
 				scan: vi.fn(),
 				scanFile: vi.fn(),
+				scanFolder: vi.fn(),
+				scanFiles: vi.fn(),
 				dryRun: vi.fn(),
 				validate: vi.fn(),
 				scanState: vi.fn(),
@@ -122,7 +133,10 @@ describe('MCP bridge against the real local API', () => {
 				searchNotes: vi.fn(),
 				getNotes: vi.fn(),
 				studyOverview: vi.fn(),
-				difficultCards: vi.fn()
+				difficultCards: vi.fn(),
+				importPreview: vi.fn(),
+				importApply: vi.fn(),
+				occlusionPull: vi.fn()
 			}
 		})
 		await server.start()

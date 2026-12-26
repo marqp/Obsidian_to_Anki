@@ -1,8 +1,44 @@
-import { PluginSettings, ParsedSettings } from './interfaces/settings-interface'
+import { PluginSettings, ParsedSettings, CompiledCustomRegexp } from './interfaces/settings-interface'
 import { App } from 'obsidian'
 import * as AnkiConnect from './anki'
-import { ID_REGEXP_STR } from './note'
+import { ID_REGEXP_STR, TAG_REGEXP_STR } from './note'
 import { escapeRegex } from './constants'
+
+function nonEmptyToken(token: string | undefined): string | null {
+	return typeof token === 'string' && token.trim() !== '' ? token : null
+}
+
+/** Precompile the 4 tag/ID variants for one custom note regexp (validating the base pattern first). */
+export function compileCustomRegexp(regexpStr: string): CompiledCustomRegexp {
+	try {
+		new RegExp(regexpStr, 'gm')
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error), variants: [] }
+	}
+	const variants: CompiledCustomRegexp['variants'] = []
+	for (const searchId of [true, false]) {
+		for (const searchTags of [true, false]) {
+			const idStr = searchId ? ID_REGEXP_STR : ''
+			const tagStr = searchTags ? TAG_REGEXP_STR : ''
+			try {
+				variants.push({ searchId, searchTags, regexp: new RegExp(regexpStr + tagStr + idStr, 'gm') })
+			} catch (error) {
+				return { error: error instanceof Error ? error.message : String(error), variants: [] }
+			}
+		}
+	}
+	return { variants }
+}
+
+function compileCustomRegexps(customRegexps: Record<string, string>): Map<string, CompiledCustomRegexp> {
+	const compiled = new Map<string, CompiledCustomRegexp>()
+	for (const [noteType, regexpStr] of Object.entries(customRegexps)) {
+		if (regexpStr) {
+			compiled.set(noteType, compileCustomRegexp(regexpStr))
+		}
+	}
+	return compiled
+}
 
 /**
  * Everything the scan pipeline needs, derived from stored settings plus the
@@ -15,11 +51,21 @@ export async function settingToData(
 	settings: PluginSettings,
 	fields_dict: Record<string, string[]>
 ): Promise<ParsedSettings> {
+	const frozenToken = nonEmptyToken(settings.Syntax['Frozen Fields Line'])
+	const deckToken = nonEmptyToken(settings.Syntax['Target Deck Line'])
+	const tagToken = nonEmptyToken(settings.Syntax['File Tags Line'])
+	const beginToken = nonEmptyToken(settings.Syntax['Begin Note'])
+	const endToken = nonEmptyToken(settings.Syntax['End Note'])
+	const beginInlineToken = nonEmptyToken(settings.Syntax['Begin Inline Note'])
+	const endInlineToken = nonEmptyToken(settings.Syntax['End Inline Note'])
+	const deleteToken = nonEmptyToken(settings.Syntax['Delete Note Line'])
+
 	return {
 		// Some processing required
 		vault_name: app.vault.getName(),
 		fields_dict,
 		custom_regexps: settings.CUSTOM_REGEXPS,
+		compiled_custom_regexps: compileCustomRegexps(settings.CUSTOM_REGEXPS),
 		file_link_fields: settings.FILE_LINK_FIELDS,
 		context_fields: settings.CONTEXT_FIELDS,
 		folder_decks: settings.FOLDER_DECKS,
@@ -38,34 +84,34 @@ export async function settingToData(
 		EXISTING_IDS: new Set<number>(),
 		loadExistingIds: () => AnkiConnect.invoke<number[]>('findNotes', { query: '' }),
 
-		// RegExp section
-		FROZEN_REGEXP: new RegExp(
-			escapeRegex(settings.Syntax['Frozen Fields Line']) + String.raw` - (.*?):\n((?:[^\n][\n]?)+)`,
-			'g'
-		),
-		DECK_REGEXP: new RegExp(
-			String.raw`^` + escapeRegex(settings.Syntax['Target Deck Line']) + String.raw`(?:\n|: )(.*)`,
-			'm'
-		),
-		TAG_REGEXP: new RegExp(
-			String.raw`^` + escapeRegex(settings.Syntax['File Tags Line']) + String.raw`(?:\n|: )(.*)`,
-			'm'
-		),
-		NOTE_REGEXP: new RegExp(
-			String.raw`^` +
-				escapeRegex(settings.Syntax['Begin Note']) +
-				String.raw`[ ]*\n([\s\S]*?\n)` +
-				escapeRegex(settings.Syntax['End Note']) +
-				String.raw`[ ]*`,
-			'gm'
-		),
-		INLINE_REGEXP: new RegExp(
-			escapeRegex(settings.Syntax['Begin Inline Note']) +
-				String.raw`(.*?)` +
-				escapeRegex(settings.Syntax['End Inline Note']),
-			'g'
-		),
-		EMPTY_REGEXP: new RegExp(escapeRegex(settings.Syntax['Delete Note Line']) + ID_REGEXP_STR, 'g'),
+		// RegExp section (empty syntax markers compile to never-matching regexes so
+		// a cleared Delete/Inline marker can never wipe notes or match every char).
+		// Supports both LF (\n) and Windows CRLF (\r\n) line endings (ADR 0004).
+		FROZEN_REGEXP: frozenToken
+			? new RegExp(escapeRegex(frozenToken) + String.raw` - (.*?):\r?\n((?:[^\r\n][\r\n]?)+)`, 'g')
+			: /(?!)/g,
+		DECK_REGEXP: deckToken
+			? new RegExp(String.raw`^` + escapeRegex(deckToken) + String.raw`(?:\r?\n|: )([^\r\n]*)`, 'm')
+			: /(?!)/m,
+		TAG_REGEXP: tagToken
+			? new RegExp(String.raw`^` + escapeRegex(tagToken) + String.raw`(?:\r?\n|: )([^\r\n]*)`, 'm')
+			: /(?!)/m,
+		NOTE_REGEXP:
+			beginToken && endToken
+				? new RegExp(
+						String.raw`^` +
+							escapeRegex(beginToken) +
+							String.raw`[ ]*\r?\n([\s\S]*?\r?\n)` +
+							escapeRegex(endToken) +
+							String.raw`[ ]*`,
+						'gm'
+					)
+				: /(?!)/gm,
+		INLINE_REGEXP:
+			beginInlineToken && endInlineToken
+				? new RegExp(escapeRegex(beginInlineToken) + String.raw`(.*?)` + escapeRegex(endInlineToken), 'g')
+				: /(?!)/g,
+		EMPTY_REGEXP: deleteToken ? new RegExp(escapeRegex(deleteToken) + ID_REGEXP_STR, 'g') : /(?!)/g,
 
 		// Just a simple transfer
 		curly_cloze: settings.Defaults.CurlyCloze,

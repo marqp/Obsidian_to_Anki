@@ -1,4 +1,4 @@
-import { AllFile } from './file'
+import { AllFile, buildLineOffsets, fencedCodeSpans, lineAtOffset } from './file'
 import type { ScanIssue } from './files-manager'
 import type { FileData } from './interfaces/settings-interface'
 import { escapeRegex } from './constants'
@@ -11,6 +11,7 @@ type ValidationKind =
 			| 'unknown-note-type'
 			| 'stale-note-id'
 			| 'duplicate-note-id'
+			| 'invalid-custom-regexp'
 	  >
 	| 'unterminated-block'
 	| 'end-marker-collision'
@@ -70,7 +71,10 @@ function idsIn(text: string): Set<number> {
 function structuralIssues(input: ValidationInput, beginNote: string): { issues: ValidationIssue[]; blocks: number } {
 	const { path, text, data } = input
 	const issues: ValidationIssue[] = []
-	const beginLine = new RegExp(`^${escapeRegex(beginNote)}[ ]*$`, 'gm')
+	const offsets = buildLineOffsets(text)
+	const escapedBegin = escapeRegex(beginNote)
+	const beginLine = new RegExp(`^${escapedBegin}[ ]*\\r?$`, 'gm')
+	const nestedBegin = new RegExp(`^${escapedBegin}[ ]*\\r?$`, 'm')
 	const blockSpans: Array<[number, number]> = []
 	const allFields = new Set(Object.values(data.fields_dict).flat())
 	for (const match of text.matchAll(data.NOTE_REGEXP)) {
@@ -85,63 +89,80 @@ function structuralIssues(input: ValidationInput, beginNote: string): { issues: 
 				severity: 'error',
 				message:
 					'A line starting with the end marker closed this block early, so the text after it is lost. Reword the line.',
-				line: lineAt(text, end),
+				line: lineAtOffset(offsets, end),
 				snippet: snippetOf(body)
 			})
 		}
-		const nested = new RegExp(`^${escapeRegex(beginNote)}[ ]*$`, 'm').exec(body)
+		const nested = nestedBegin.exec(body)
 		if (nested) {
 			issues.push({
 				file: path,
 				kind: 'unterminated-block',
 				severity: 'error',
 				message: 'This block has no end marker before the next one starts, so the two became one card.',
-				line: lineAt(text, match.index),
+				line: lineAtOffset(offsets, match.index),
 				snippet: snippetOf(body)
 			})
 		}
-		const lines = body.split('\n')
-		const fields = data.fields_dict[lines[0].trim()]
+		const rawLines = body.split(/\r?\n/)
+		const firstNonEmpty = rawLines.findIndex((line) => line.trim() !== '')
+		if (firstNonEmpty === -1) {
+			continue
+		}
+		const noteType = rawLines[firstNonEmpty].trim()
+		const fields = data.fields_dict[noteType]
 		if (!fields) {
 			continue
 		}
 		// Lines without a label stay in the field above, so a Basic block with no
 		// "Back:" line puts its answer on the front and makes a card with no back.
 		// A block that swallowed the next one is already reported, and its labels prove nothing.
-		if (!nested && fields[1] === 'Back' && !lines.some((line) => line.startsWith('Back:'))) {
+		if (
+			!nested &&
+			fields[1] === 'Back' &&
+			!rawLines.slice(firstNonEmpty + 1).some((line) => line.startsWith('Back:'))
+		) {
 			issues.push({
 				file: path,
 				kind: 'missing-back-label',
 				severity: 'warning',
 				message: `No line starts with "Back:", so the whole block went to ${fields[0]} and the card has no answer. Start the answer with "Back:".`,
-				line: lineAt(text, match.index),
+				line: lineAtOffset(offsets, match.index),
 				snippet: snippetOf(body)
 			})
 		}
 		const foreign = [...allFields].filter((name) => !fields.includes(name))
-		lines.slice(1).forEach((line, index) => {
+		const blockStartLine = lineAtOffset(offsets, match.index)
+		rawLines.slice(firstNonEmpty + 1).forEach((line, index) => {
 			const label = foreign.find((name) => line.startsWith(`${name}:`))
 			if (label !== undefined) {
 				issues.push({
 					file: path,
 					kind: 'literal-field-label',
 					severity: 'warning',
-					message: `"${label}:" is not a field of ${lines[0].trim()}, so it appears as literal text on the card.`,
-					line: lineAt(text, match.index) + index + 2,
+					message: `"${label}:" is not a field of ${noteType}, so it appears as literal text on the card.`,
+					line: blockStartLine + firstNonEmpty + index + 2,
 					snippet: snippetOf(line)
 				})
 			}
 		})
 	}
+	// Two-pointer sweep over sorted non-overlapping blockSpans: O(M + B) instead of O(M * B).
+	let spanIdx = 0
 	for (const match of text.matchAll(beginLine)) {
-		if (!blockSpans.some(([start, end]) => match.index >= start && match.index < end)) {
+		const pos = match.index
+		while (spanIdx < blockSpans.length && blockSpans[spanIdx][1] <= pos) {
+			spanIdx++
+		}
+		const inside = spanIdx < blockSpans.length && pos >= blockSpans[spanIdx][0] && pos < blockSpans[spanIdx][1]
+		if (!inside) {
 			issues.push({
 				file: path,
 				kind: 'unterminated-block',
 				severity: 'error',
 				message: 'This block has no end marker, so it is ignored.',
-				line: lineAt(text, match.index),
-				snippet: snippetOf(text.slice(match.index, match.index + SNIPPET_LENGTH))
+				line: lineAtOffset(offsets, pos),
+				snippet: snippetOf(text.slice(pos, pos + SNIPPET_LENGTH))
 			})
 		}
 	}
@@ -164,8 +185,25 @@ const PARSER_KINDS: ReadonlySet<string> = new Set([
 	'occlusion-image-missing',
 	'unknown-note-type',
 	'stale-note-id',
-	'duplicate-note-id'
+	'duplicate-note-id',
+	'invalid-custom-regexp'
 ])
+
+/** First offset of `ID: noteId` outside fenced code blocks and DELETE lines. */
+function findLiveNoteIdOffset(text: string, noteId: number, emptyRegexp: RegExp): number {
+	const ignore: Array<[number, number]> = [...fencedCodeSpans(text)]
+	for (const match of text.matchAll(emptyRegexp)) {
+		ignore.push([match.index, match.index + match[0].length])
+	}
+	const pattern = new RegExp(`(?:<!--)?ID: ${noteId}\\b`, 'g')
+	for (const match of text.matchAll(pattern)) {
+		const pos = match.index ?? 0
+		if (!ignore.some(([start, end]) => pos >= start && pos < end)) {
+			return pos
+		}
+	}
+	return Math.max(0, text.search(new RegExp(`ID: ${noteId}\\b`)))
+}
 
 /**
  * Check card syntax without changing anything and regardless of whether a file
@@ -174,7 +212,7 @@ const PARSER_KINDS: ReadonlySet<string> = new Set([
  */
 export function validateFiles(inputs: ValidationInput[], options: ValidationOptions): ValidationReport {
 	const issues: ValidationIssue[] = []
-	const filesById = new Map<number, Array<{ path: string; text: string }>>()
+	const filesById = new Map<number, Array<{ path: string; text: string; emptyRegexp: RegExp }>>()
 	let blocks = 0
 	for (const input of inputs) {
 		const structure = structuralIssues(input, options.beginNote)
@@ -195,7 +233,12 @@ export function validateFiles(inputs: ValidationInput[], options: ValidationOpti
 			}
 		}
 		for (const id of new Set(file.getNoteIdsInFile())) {
-			filesById.set(id, [...(filesById.get(id) ?? []), { path: input.path, text: input.text }])
+			const list = filesById.get(id)
+			if (list) {
+				list.push({ path: input.path, text: input.text, emptyRegexp: input.data.EMPTY_REGEXP })
+			} else {
+				filesById.set(id, [{ path: input.path, text: input.text, emptyRegexp: input.data.EMPTY_REGEXP }])
+			}
 		}
 	}
 	for (const [noteId, files] of filesById) {
@@ -203,8 +246,8 @@ export function validateFiles(inputs: ValidationInput[], options: ValidationOpti
 			continue
 		}
 		const paths = files.map((file) => file.path)
-		for (const { path, text } of files) {
-			const position = text.search(new RegExp(`ID: ${noteId}\\b`))
+		for (const { path, text, emptyRegexp } of files) {
+			const position = findLiveNoteIdOffset(text, noteId, emptyRegexp)
 			issues.push({
 				file: path,
 				kind: 'duplicate-note-id',

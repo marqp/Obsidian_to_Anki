@@ -49,6 +49,7 @@ describe('requests_1 media batch', () => {
 		const vault = {
 			read: async () => '',
 			readBinary,
+			markdownFiles: () => [],
 			process: vi.fn(),
 			getCache: () => ({}),
 			getFirstLinkpathDest: (link: string) => dest(link),
@@ -60,7 +61,7 @@ describe('requests_1 media batch', () => {
 		manager.files = []
 		const empty = { error: null, result: [] }
 		const multiResponse = [empty, empty, empty, empty, empty, empty, { error: null, result: mediaResult }]
-		const invokeMock = vi.fn(async (action: string) => {
+		const invokeMock = vi.fn(async (action: string, _params?: Record<string, unknown>): Promise<unknown> => {
 			if (action === 'apiReflect') {
 				return { scopes: ['actions'], actions: ['updateNote', 'updateNoteModel'] }
 			}
@@ -309,16 +310,79 @@ describe('requests_1 media batch', () => {
 		expect(manager.scanIssues).toEqual([])
 	})
 
-	it('does not list the media when no file is cached', async () => {
+	it('does not list Anki media when no scanned file cites media', async () => {
+		const { manager, invokeMock } = mediaManager([{ path: 'a.md', media: [] }], () => null, [])
+
+		await manager.requests_1()
+
+		expect(invokeMock.mock.calls.map((call) => call[0])).not.toContain('getMediaFilesNames')
+	})
+
+	it('refuses vault-to-vault basename collisions instead of overwriting silently (ADR 0002)', async () => {
 		const { manager, invokeMock } = mediaManager(
-			[{ path: 'a.md', media: ['new.png'] }],
+			[
+				{ path: 'a.md', media: ['folderA/fig.png'] },
+				{ path: 'b.md', media: ['folderB/fig.png'] }
+			],
 			(link) => locatedFile(link),
 			[{ error: null }]
 		)
 
 		await manager.requests_1()
 
-		expect(invokeMock.mock.calls.map((call) => call[0])).not.toContain('getMediaFilesNames')
+		expect(uploadedFilenames(invokeMock)).toEqual(['fig.png'])
+		expect(manager.scanIssues).toContainEqual(
+			expect.objectContaining({
+				file: 'b.md',
+				kind: 'media-collision',
+				error: expect.stringContaining('folderB/fig.png')
+			})
+		)
+	})
+
+	it('refuses overwriting an unrecorded Anki file with different bytes and adopts matching bytes (ADR 0002)', async () => {
+		const { manager, invokeMock } = mediaManager(
+			[{ path: 'a.md', media: ['different.png', 'identical.png'] }],
+			(link) => locatedFile(link),
+			[],
+			[],
+			() => ['different.png', 'identical.png'],
+			async () => encoded('vault-bytes')
+		)
+		const base = invokeMock.getMockImplementation()
+		invokeMock.mockImplementation(async (action: string, params?: Record<string, unknown>) => {
+			if (action === 'retrieveMediaFile') {
+				return params?.['filename'] === 'identical.png'
+					? Buffer.from('vault-bytes').toString('base64')
+					: Buffer.from('anki-other-bytes').toString('base64')
+			}
+			return base?.(action)
+		})
+
+		await manager.requests_1()
+
+		expect(uploadedFilenames(invokeMock)).toEqual([])
+		expect(manager.added_media_set.has('identical.png')).toBe(true)
+		expect(manager.mediaRecords['identical.png']?.hash).toBe(hashBytes(encoded('vault-bytes')))
+		expect(manager.added_media_set.has('different.png')).toBe(false)
+		expect(manager.scanIssues).toContainEqual(
+			expect.objectContaining({ file: 'different.png', kind: 'media-differs' })
+		)
+	})
+
+	it('prunes Media Records and Added Media for deleted vault files (ADR 0002)', () => {
+		const { manager } = mediaManager([], () => null, [], ['kept.png', 'deleted.png'])
+		;(manager as unknown as { vault: { pathExists: (p: string) => boolean } }).vault.pathExists = (p: string) =>
+			p === 'kept.png'
+		manager.mediaRecords = {
+			'kept.png': { path: 'kept.png', hash: 'h1', mtime: 1, size: 1 },
+			'deleted.png': { path: 'deleted.png', hash: 'h2', mtime: 1, size: 1 }
+		}
+		manager.pruneDeletedMedia()
+
+		expect(Object.keys(manager.mediaRecords)).toEqual(['kept.png'])
+		expect([...manager.added_media_set]).toEqual(['kept.png'])
+		expect(manager.mediaRecordsChanged).toBe(true)
 	})
 
 	it('notifies on the legacy media-batch error', async () => {

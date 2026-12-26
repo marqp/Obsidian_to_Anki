@@ -5,7 +5,8 @@
  */
 
 const MASK_REGEXP = /{{c(\d+)::image-occlusion:([\s\S]+?)}}/g
-const IMAGE_REGEXP = /<img\b|!\[\[/
+const IMAGE_EXT_REGEXP = /\.(?:png|jpe?g|gif|bmp|svg|tiff|webp)$/i
+const IMAGE_REGEXP = /<img\b|!\[\[[^\]|#]+\.(?:png|jpe?g|gif|bmp|svg|tiff|webp)(?:[|#\]]|$)/i
 const EMBED_REGEXP = /!\[\[([^\]|#]+)/g
 /** Masks drawn by hand can pass the edge of the image by a hair. */
 const EDGE_TOLERANCE = 0.01
@@ -29,7 +30,11 @@ interface Mask {
 }
 
 function parseMask(card: string, body: string): Mask {
-	const [shape, ...parts] = body.split(':')
+	const firstColon = body.indexOf(':')
+	const shape = firstColon === -1 ? body : body.slice(0, firstColon)
+	const rest = firstColon === -1 ? '' : body.slice(firstColon + 1)
+	// Split on `:` only before a property key (`name=`), so colons inside `text=Step 1: foo` survive intact.
+	const parts = rest === '' ? [] : rest.split(/:(?=[a-zA-Z_][\w-]*=)/)
 	const properties = new Map<string, string>()
 	for (const part of parts) {
 		const separator = part.indexOf('=')
@@ -44,15 +49,23 @@ function masksIn(text: string): Mask[] {
 	return Array.from(text.matchAll(MASK_REGEXP), (match) => parseMask(match[1], match[2]))
 }
 
+function parseFinite(raw: string | undefined): number {
+	if (raw === undefined || raw.trim() === '') {
+		return Number.NaN
+	}
+	return Number(raw)
+}
+
 function numberAt(mask: Mask, name: string): number {
-	return Number(mask.properties.get(name) ?? Number.NaN)
+	return parseFinite(mask.properties.get(name))
 }
 
 function polygonPoints(points: string): number[][] {
-	return points
-		.trim()
-		.split(/\s+/)
-		.map((point) => point.split(',').map(Number))
+	const trimmed = points.trim()
+	if (trimmed === '') {
+		return []
+	}
+	return trimmed.split(/\s+/).map((point) => point.split(',').map((coord) => parseFinite(coord)))
 }
 
 /** [left, top, right, bottom] of a shape this module knows, or null if its numbers do not add up. */
@@ -80,6 +93,9 @@ function bounds(mask: Mask): number[] | null {
 }
 
 function maskProblem(mask: Mask): string | undefined {
+	if (!Number.isInteger(mask.card) || mask.card < 1) {
+		return `c${mask.card} ${mask.shape} has an invalid card number (must be >= 1)`
+	}
 	const required = REQUIRED_PROPERTIES[mask.shape]
 	// Anki also has text shapes, whose values this module cannot judge.
 	if (required === undefined) {
@@ -118,9 +134,11 @@ export function occlusionProblem(fields: string[]): string | undefined {
 	return undefined
 }
 
-/** The links of the `![[...]]` embeds in a note's Markdown, without size or heading. */
+/** The links of image `![[...]]` embeds in a note's Markdown, without size or heading. */
 export function embeddedLinks(text: string): string[] {
-	return Array.from(text.matchAll(EMBED_REGEXP), (match) => match[1].trim())
+	return Array.from(text.matchAll(EMBED_REGEXP), (match) => match[1].trim()).filter((link) =>
+		IMAGE_EXT_REGEXP.test(link)
+	)
 }
 
 function canonicalValue(value: string): string {

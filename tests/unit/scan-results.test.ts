@@ -32,6 +32,8 @@ function setup(edits: DryRunNoteSpec[], daemon: Daemon, data: ParsedSettings = c
 	const manager = new FileManager({ vault: { getName: () => 'vault' } } as unknown as App, data, [], {}, [], {
 		vault: {
 			read: async () => '',
+			readBinary: async () => new ArrayBuffer(0),
+			markdownFiles: () => [],
 			process: vi.fn(async (_file, fn: (text: string) => string) => fn('')),
 			getCache: () => ({}),
 			getFirstLinkpathDest: () => null,
@@ -51,6 +53,12 @@ function setup(edits: DryRunNoteSpec[], daemon: Daemon, data: ParsedSettings = c
 				return daemon.sync?.()
 			}
 			if (action === 'findNotes') {
+				return []
+			}
+			if (action === 'notesInfo') {
+				return Array.isArray(daemon.notesInfo) ? daemon.notesInfo : []
+			}
+			if (action === 'cardsInfo') {
 				return []
 			}
 			multiCalls += 1
@@ -342,6 +350,61 @@ describe('getHashes: only clean files are marked as synced', () => {
 
 		expect(Object.keys(manager.getHashes())).toEqual(['dry-run.md'])
 		expect(manager.scanIssues).toHaveLength(1)
+	})
+
+	it('counts a deck-only move in updatedNoteCount() to match dry-run wouldUpdate (ADR 0001)', async () => {
+		const data = createParsedSettings()
+		const manager = new FileManager({ vault: { getName: () => 'vault' } } as unknown as App, data, [], {}, [], {
+			vault: {
+				read: async () => '',
+				readBinary: async () => new ArrayBuffer(0),
+				markdownFiles: () => [],
+				process: vi.fn(async (_file, fn: (text: string) => string) => fn('')),
+				getCache: () => ({}),
+				getFirstLinkpathDest: () => null,
+				getFullPath: (path: string) => path
+			}
+		})
+		const [file] = createManagerFiles(
+			data,
+			[{ id: 1, fields: { Front: 'same' }, tags: [], deck: 'TargetDeck' }],
+			[]
+		)
+		file.target_deck = 'TargetDeck'
+		manager.ownFiles = [file]
+		manager.files = []
+		let multiCalls = 0
+		const info = ankiNote(1, 'same')
+		AnkiConnect.setTransport({
+			invoke: vi.fn(async (action: string) => {
+				if (action === 'apiReflect') {
+					return { scopes: ['actions'], actions: ['updateNote'] }
+				}
+				if (action === 'notesInfo') {
+					return [info]
+				}
+				if (action === 'cardsInfo') {
+					return [{ cardId: 10, deckName: 'OldDeck' }]
+				}
+				multiCalls += 1
+				if (multiCalls > 1) {
+					return [{ result: [ok], error: null }]
+				}
+				return [
+					{ result: [], error: null },
+					{ result: [{ result: [], error: null }], error: null },
+					{ result: [{ result: [info], error: null }], error: null },
+					{ result: [], error: null },
+					{ result: [{ result: [ok], error: null }], error: null },
+					{ result: [ok], error: null },
+					{ result: [], error: null }
+				]
+			})
+		})
+
+		await manager.requests_1()
+
+		expect(manager.updatedNoteCount()).toBe(1)
 	})
 
 	it('retries every file when a whole batch failed', async () => {

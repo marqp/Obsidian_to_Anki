@@ -36,6 +36,7 @@ export default defineConfig({
 				'src/progress-notice.ts',
 				'src/api-server.ts',
 				'src/setting-to-data.ts',
+				'src/ui/dry-run-modal.ts',
 				'src/ui/settings-migration.ts',
 				'src/anki-import.ts',
 				'src/anki-read.ts',

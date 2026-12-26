@@ -1,4 +1,5 @@
 import { existsSync } from 'fs'
+import { delimiter, join } from 'path'
 import { spawn, type ChildProcess } from 'child_process'
 import * as AnkiConnect from './anki'
 
@@ -29,11 +30,28 @@ export interface Spawner {
 	spawn: (command: string, args: string[], options: object) => { unref: () => void } | ChildProcess
 }
 
+function findOnPath(
+	binary: string,
+	env: Record<string, string | undefined> = process.env as Record<string, string | undefined>,
+	pathExists: (candidate: string) => boolean = existsSync
+): boolean {
+	const pathValue = env['PATH']
+	if (!pathValue) {
+		return false
+	}
+	for (const dir of pathValue.split(delimiter)) {
+		if (dir && pathExists(join(dir, binary))) {
+			return true
+		}
+	}
+	return false
+}
+
 const realEnvironment: LaunchEnvironment = {
 	platform: process.platform,
 	env: process.env as Record<string, string | undefined>,
 	pathExists: existsSync,
-	pathOnPath: () => true
+	pathOnPath: (binary) => findOnPath(binary)
 }
 
 const realSpawner: Spawner = {
@@ -68,15 +86,21 @@ export async function describeConnectionFailure(probe: typeof probeAnkiStatus = 
 		: result.message
 }
 
+const BUSY_PORT_MESSAGE =
+	'Port 8765 answered, but it is not AnkiConnect. Check what else is listening on 127.0.0.1:8765.'
+const STARTING_OR_BUSY_MESSAGE =
+	'Anki is not answering yet — it may still be starting. Try the scan again in a few seconds.'
+
 /**
  * Classify the AnkiConnect endpoint without side effects. Never throws:
  * every failure mode maps to a status with an actionable message.
  */
 export async function probeAnkiStatus(
-	invokeFn: typeof AnkiConnect.invoke = AnkiConnect.invoke,
-	timeoutMs = PROBE_TIMEOUT_MS
+	invokeFn: (action: string, params?: Record<string, unknown>) => Promise<unknown> = AnkiConnect.invoke,
+	timeoutMs = PROBE_TIMEOUT_MS,
+	hasKey = AnkiConnect.hasConfiguredApiKey()
 ): Promise<AnkiProbe> {
-	type ProbeResult = AnkiConnect.PermissionResult | { probeError: unknown } | { timedOut: true }
+	type ProbeResult = AnkiConnect.PermissionResult | { probeError: unknown } | { timedOut: true } | unknown
 
 	const probeCall = invokeFn('requestPermission').then(
 		(value) => value as AnkiConnect.PermissionResult,
@@ -84,21 +108,51 @@ export async function probeAnkiStatus(
 	)
 	const result: ProbeResult = await withTimeout<ProbeResult>(probeCall, timeoutMs, () => ({ timedOut: true }))
 	if (typeof result === 'object' && result !== null && 'timedOut' in result) {
-		return {
-			status: 'starting-or-busy',
-			message: 'Anki is not answering yet — it may still be starting. Try the scan again in a few seconds.'
-		}
+		return { status: 'starting-or-busy', message: STARTING_OR_BUSY_MESSAGE }
 	}
 	if (typeof result === 'object' && result !== null && 'probeError' in result) {
 		return classifyProbeError((result as { probeError: unknown }).probeError)
 	}
+	if (typeof result !== 'object' || result === null || !('permission' in result)) {
+		return { status: 'busy-port', message: BUSY_PORT_MESSAGE }
+	}
 	const permission = result as AnkiConnect.PermissionResult
 	if (permission.permission === 'granted') {
 		if (AnkiConnect.requiresApiKey(permission)) {
-			return {
-				status: 'needs-key',
-				message: 'AnkiConnect requires an API key. Set it in the plugin settings (Anki API Key).',
-				version: permission.version
+			if (!hasKey) {
+				return {
+					status: 'needs-key',
+					message: 'AnkiConnect requires an API key. Set it in the plugin settings (Anki API Key).',
+					version: permission.version
+				}
+			}
+			// requestPermission always sets requireApikey: true even when a valid key
+			// is supplied, so verify authentication with a lightweight `version` call.
+			const verifyCall = invokeFn('version').then(
+				() => ({ ok: true as const }),
+				(error: unknown) => ({ probeError: error })
+			)
+			const verified = await withTimeout<{ ok: true } | { probeError: unknown } | { timedOut: true }>(
+				verifyCall,
+				timeoutMs,
+				() => ({ timedOut: true })
+			)
+			if ('timedOut' in verified) {
+				return { status: 'starting-or-busy', message: STARTING_OR_BUSY_MESSAGE }
+			}
+			if ('probeError' in verified) {
+				if (
+					verified.probeError instanceof AnkiConnect.AnkiConnectError &&
+					/api key/i.test(verified.probeError.ankiError)
+				) {
+					return {
+						status: 'needs-key',
+						message:
+							'AnkiConnect rejected the configured API key. Check "Anki API Key" in the plugin settings.',
+						version: permission.version
+					}
+				}
+				return classifyProbeError(verified.probeError)
 			}
 		}
 		return {
@@ -107,30 +161,32 @@ export async function probeAnkiStatus(
 			version: permission.version
 		}
 	}
-	return {
-		status: 'denied-origin',
-		message: 'Anki denied permission. Check the AnkiConnect webCorsOriginList.'
+	if (permission.permission === 'denied') {
+		return {
+			status: 'denied-origin',
+			message: 'Anki denied permission. Check the AnkiConnect webCorsOriginList.'
+		}
 	}
+	return { status: 'busy-port', message: BUSY_PORT_MESSAGE }
 }
 
 function classifyProbeError(error: unknown): AnkiProbe {
 	const message = error instanceof Error ? `${error.message} ${String(error.cause ?? '')}` : String(error)
+	// Check non-Anki HTTP/JSON failures and timeouts BEFORE `Failed to connect`,
+	// because transports wrap non-AnkiConnect errors with `Failed to connect to Anki: ...`.
+	if (/unexpected|<!DOCTYPE|<html|not valid JSON|JSON|malformed response from AnkiConnect/i.test(message)) {
+		return { status: 'busy-port', message: BUSY_PORT_MESSAGE }
+	}
+	if (/timed out/i.test(message)) {
+		return { status: 'starting-or-busy', message: STARTING_OR_BUSY_MESSAGE }
+	}
 	if (/ECONNREFUSED|Failed to connect|fetch failed|Load failed|NetworkError/i.test(message)) {
 		return {
 			status: 'closed',
 			message: 'Anki does not seem to be running. Open Anki (or enable Auto-launch Anki) and run the scan again.'
 		}
 	}
-	if (/unexpected|<!DOCTYPE|<html|not valid JSON|JSON/i.test(message)) {
-		return {
-			status: 'busy-port',
-			message: 'Port 8765 answered, but it is not AnkiConnect. Check what else is listening on 127.0.0.1:8765.'
-		}
-	}
-	return {
-		status: 'starting-or-busy',
-		message: 'Anki is not answering yet — it may still be starting. Try the scan again in a few seconds.'
-	}
+	return { status: 'starting-or-busy', message: STARTING_OR_BUSY_MESSAGE }
 }
 
 /**
@@ -194,10 +250,16 @@ export async function launchAnki(
 		return 'no-target'
 	}
 	const spawner = options.spawner ?? realSpawner
-	spawner.spawn(target.command, target.args, { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+	const child = spawner.spawn(target.command, target.args, { detached: true, stdio: 'ignore', windowsHide: true })
+	if ('on' in child && typeof child.on === 'function') {
+		child.on('error', (error: unknown) => {
+			console.warn('[Obsidian_to_Anki] failed to auto-launch Anki:', error)
+		})
+	}
+	child.unref()
 	const wait = options.waitMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 	await wait(LAUNCH_GRACE_MS)
 	const probe = options.probe ?? (() => probeAnkiStatus())
 	const status = await probe()
-	return status.status === 'ready' || status.status === 'needs-key' ? 'launched-and-ready' : 'launched-pending'
+	return status.status === 'ready' ? 'launched-and-ready' : 'launched-pending'
 }

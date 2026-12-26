@@ -62,7 +62,7 @@ describe('orphan deletion: initialiseFiles wiring', () => {
 		const entry = hashes['note.md'] as { noteIds?: number[] }
 		expect(entry.noteIds).toEqual([1])
 
-		const invokeMock = vi.fn(async (action: string) => {
+		const invokeMock = vi.fn(async (action: string, _params?: Record<string, unknown>) => {
 			if (action === 'apiReflect') {
 				return { scopes: ['actions'], actions: [] }
 			}
@@ -218,6 +218,85 @@ describe('orphan deletion: initialiseFiles wiring', () => {
 
 		expect(manager.orphanNoteIds).toEqual([])
 		expect(manager.ownFiles[0].notes_to_delete).toEqual([2])
+	})
+
+	it('never orphans live cards when a file contains inline multi-backtick or unclosed triple backticks (ADR 0003)', async () => {
+		const parsed = createParsedSettings({
+			delete_removed_notes: true,
+			EXISTING_IDS: new Set([1, 2])
+		})
+		const content = [
+			'Inline fence doc: ```` ``` ````',
+			'',
+			'START',
+			'Basic',
+			'Front: live card 1',
+			'Back: answer 1',
+			'<!--ID: 1-->',
+			'END',
+			'',
+			'```js',
+			'console.log("normal fence")',
+			'```',
+			'',
+			'```',
+			'unclosed fence below',
+			'START',
+			'Basic',
+			'Front: live card 2',
+			'Back: answer 2',
+			'<!--ID: 2-->',
+			'END'
+		].join('\n')
+		const { app } = fakeApp(content)
+		const manager = new FileManager(app, parsed, [fakeTFile()], storedEntry([1, 2]), [])
+		await manager.initialiseFiles()
+
+		expect(manager.orphanNoteIds).toEqual([])
+	})
+
+	it('ignores stale File Records of deleted vault files when computing orphans (ADR 0003 Layer 3)', async () => {
+		const parsed = createParsedSettings({
+			delete_removed_notes: true,
+			EXISTING_IDS: new Set([1, 2])
+		})
+		const { app } = fakeApp(NOTE_WITH_ID_1)
+		const hashes: FileHashes = {
+			...storedEntry([1, 2]),
+			'deleted.md': { hash: 'old', mtime: 1, size: 1, noteIds: [2] }
+		}
+		const manager = new FileManager(app, parsed, [fakeTFile()], hashes, [], {
+			vault: {
+				read: async () => NOTE_WITH_ID_1,
+				readBinary: async () => new ArrayBuffer(0),
+				markdownFiles: () => [fakeTFile()],
+				process: async (_f, fn) => fn(NOTE_WITH_ID_1),
+				getCache: () => ({}),
+				getFirstLinkpathDest: () => null,
+				getFullPath: (p) => p,
+				pathExists: (path) => path === 'note.md'
+			}
+		})
+		await manager.initialiseFiles()
+
+		expect(manager.orphanNoteIds).toEqual([2])
+	})
+
+	it('snapshots read-time file stat so a concurrent edit during network I/O is never skipped on next scan', async () => {
+		const parsed = createParsedSettings({ EXISTING_IDS: new Set([1]) })
+		const { app } = fakeApp(NOTE_WITH_ID_1)
+		const tfile = fakeTFile()
+		const manager = new FileManager(app, parsed, [tfile], storedEntry([1]), [])
+		await manager.initialiseFiles()
+
+		// Simulate the user editing the file on disk while requests_1 is in flight.
+		tfile.stat.mtime = 999
+		tfile.stat.size = 555
+
+		const hashes = manager.getHashes()
+		const entry = hashes['note.md'] as { mtime: number; size: number }
+		expect(entry.mtime).toBe(200)
+		expect(entry.size).toBe(100)
 	})
 })
 

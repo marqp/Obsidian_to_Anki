@@ -5,10 +5,10 @@ test or a written justification — never a silent ignore. This file is the
 written-justification side of that rule, plus a backlog of concrete kill
 ideas for the rest.
 
-- Scope: `stryker.config.mjs` — full engine (every `src/` module except
-  `settings.ts`, which is Obsidian-UI without a DOM in tests). Extended in
-  Wave 5 (PR-15); previously only `scan-optimizations.ts`, `constants.ts`,
-  `note.ts`, `setting-to-data.ts`.
+- Scope: `stryker.config.mjs` — full engine plus `src/ui/dry-run-modal.ts` (every `src/`
+  module except `settings.ts`, which is Obsidian-UI without a full DOM in tests). Extended in
+  Wave 5 (PR-15) and again for `dry-run-modal.ts`; previously only `scan-optimizations.ts`,
+  `constants.ts`, `note.ts`, `setting-to-data.ts`.
 - Last reviewed: 2026-09-17 post-#38, score **94.05** on the scoped run
   (`note.ts` 94.12, `scan-optimizations.ts` 92.38, `setting-to-data.ts`
   96.72; break threshold 60). The pre-extension peak was 92.09 on the
@@ -189,8 +189,6 @@ scratch copy, run only the suspect file, confirm red, restore):
   test. Unit mutants on the fragment survive perTest attribution; the
   behavior is covered at the parity/suite level.
 
-## Out of scope for this log
-
 ### src/note.ts (defensive guards — keep)
 
 - L205/L218 `lastLine === undefined` guards: `String.split` never yields an
@@ -205,6 +203,7 @@ scratch copy, run only the suspect file, confirm red, restore):
 - L293 `result.index ?? 0`: `String.match` always sets `index` on success,
   so the fallback is dead; `index > 0` is unreachable in valid flows
   (ID/tags are always trailing when present). Keep.
+
 ## Resolved backlogs (done in #38 — kept as history)
 
 ### src/scan-optimizations.ts (`scan-optimizations.test.ts`)

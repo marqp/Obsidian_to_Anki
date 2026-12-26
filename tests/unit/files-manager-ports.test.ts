@@ -29,6 +29,9 @@ function fakeVault(contents: Record<string, string>, caches: Record<string, obje
 			reads.push(file.path)
 			return this.contents.get(file.path) ?? ''
 		},
+		async readBinary() {
+			return new ArrayBuffer(0)
+		},
 		markdownFiles() {
 			return [...this.contents.keys()].map((path) => ({ path }) as TFile)
 		},
@@ -312,5 +315,50 @@ describe('VaultPort helpers', () => {
 	it('exposes the parsed file data untouched (sanity for fake plumbing)', () => {
 		const data: FileData = createParsedSettings() as FileData
 		expect(data.vault_name).toBe('test-vault')
+	})
+
+	it('refreshes { mtime, size } in getHashes() on MD5 hit so the next scan skips reading disk', async () => {
+		const vault = fakeVault({ 'a.md': NOTE })
+		const hash = Md5.hashStr(NOTE)
+		const stored = { 'a.md': { hash, mtime: 100, size: NOTE.length, noteIds: [42] } }
+		const manager = new FileManager(
+			{} as never,
+			createParsedSettings(),
+			[tfile('a.md', { mtime: 999, size: NOTE.length })],
+			stored,
+			[],
+			{ vault }
+		)
+		await manager.initialiseFiles()
+
+		expect(manager.ownFiles).toEqual([])
+		expect(manager.hasRefreshedStats()).toBe(true)
+		expect(manager.getHashes()['a.md']).toEqual({ hash, mtime: 999, size: NOTE.length, noteIds: [42] })
+	})
+
+	it('skips loadExistingIds for a pure-new file with no IDs and no stored noteIds', async () => {
+		const load = vi.fn(async () => [1, 2])
+		const manager = new FileManager(
+			{} as never,
+			createParsedSettings({ loadExistingIds: load }),
+			[tfile('new.md', { mtime: 1, size: NOTE.length })],
+			{},
+			[],
+			{ vault: fakeVault({ 'new.md': NOTE }) }
+		)
+		await manager.initialiseFiles()
+
+		expect(manager.ownFiles).toHaveLength(1)
+		expect(load).not.toHaveBeenCalled()
+	})
+
+	it('skips the empty requests_2 HTTP multi when no decks, tags, or models need follow-up', async () => {
+		const invoke = vi.fn(async () => [])
+		AnkiConnect.setTransport({ invoke })
+		const manager = new FileManager({} as never, createParsedSettings(), [], {}, [], { vault: fakeVault({}) })
+
+		await manager.requests_2()
+
+		expect(invoke).not.toHaveBeenCalled()
 	})
 })

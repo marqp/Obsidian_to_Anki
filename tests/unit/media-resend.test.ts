@@ -43,6 +43,7 @@ function managerFor(setup: Setup) {
 		read: async () => '',
 		process: vi.fn(),
 		getCache: () => ({}),
+		markdownFiles: () => [],
 		getFirstLinkpathDest: (link: string) => {
 			if (setup.vault[link] === undefined) {
 				return null

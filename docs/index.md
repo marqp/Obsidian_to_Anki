@@ -23,3 +23,9 @@
 - [parity.md](./parity.md) — check that the vault and Anki match, and fix what differs.
 - [config.md](./config.md) — every setting with default, what it does, when to change it.
 - [troubleshooting.md](./troubleshooting.md) — symptoms first, causes, exact fixes.
+
+## Automation, Import & Architecture
+
+- [mcp/README.md](../mcp/README.md) — Local HTTP API, stdio MCP bridge, read-only queries, Anki-to-Obsidian import, and Image Occlusion mask pull.
+- [GLOSSARY.md](../GLOSSARY.md) — canonical domain vocabulary for this codebase.
+- [docs/adr/](./adr/0001-preflight-sync-and-conflict-rollback.md) — architectural decision records (0001–0004).

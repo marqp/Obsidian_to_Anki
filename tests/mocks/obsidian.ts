@@ -86,6 +86,7 @@ export class Plugin {
 	addRibbonIcon(icon: string, title: string, callback: () => void): any {}
 	addCommand(cmd: any): any {}
 	registerInterval(id: any): void {}
+	register(cb: () => void): void {}
 }
 
 function makeMockRow(cells = 4) {
@@ -119,8 +120,16 @@ function makeMockTableSection() {
 
 function makeMockTable() {
 	const table = makeMockEl('table', { cls: 'anki-settings-table' })
-	table['createTHead'] = () => makeMockTableSection()
-	table['createTBody'] = () => makeMockTableSection()
+	table['createTHead'] = () => {
+		const head = makeMockTableSection()
+		;(table['children'] as unknown[]).push(head)
+		return head
+	}
+	table['createTBody'] = () => {
+		const body = makeMockTableSection()
+		;(table['children'] as unknown[]).push(body)
+		return body
+	}
 	return table
 }
 
@@ -143,7 +152,22 @@ function makeMockEl(tag = 'div', options: { cls?: string; text?: string } = {}) 
 		return child
 	}
 	el['addClass'] = (cls: string) => {
-		el['cls'] = `${el['cls']} ${cls}`.trim()
+		const parts = String(el['cls'] ?? '')
+			.split(/\s+/)
+			.filter(Boolean)
+		if (!parts.includes(cls)) {
+			parts.push(cls)
+		}
+		el['cls'] = parts.join(' ')
+	}
+	el['removeClass'] = (cls: string) => {
+		el['cls'] = String(el['cls'] ?? '')
+			.split(/\s+/)
+			.filter((c) => c && c !== cls)
+			.join(' ')
+	}
+	el['remove'] = () => {
+		el['removed'] = true
 	}
 	el['setAttr'] = (name: string, value: string) => {
 		;(el as Record<string, unknown>)[`attr:${name}`] = value
@@ -151,6 +175,11 @@ function makeMockEl(tag = 'div', options: { cls?: string; text?: string } = {}) 
 	el['addEventListener'] = (event: string, cb: () => void) => {
 		const listeners = el['listeners'] as Record<string, Array<() => void>>
 		listeners[event] = [...(listeners[event] ?? []), cb]
+	}
+	el['dispatchEvent'] = (event: string) => {
+		for (const cb of (el['listeners'] as Record<string, Array<() => void>>)[event] ?? []) {
+			cb()
+		}
 	}
 	el['click'] = () => {
 		for (const cb of (el['listeners'] as Record<string, Array<() => void>>)['click'] ?? []) {
@@ -202,26 +231,43 @@ export abstract class AbstractInputSuggest<T> {
 }
 
 export class Setting {
-	settingEl = {}
+	settingEl: any = {}
 	infoEl = { remove() {} }
 	controlEl = { className: '' }
 	inputEl = { rows: 0, cols: 0, value: '', title: '', style: {} as Record<string, string> }
-	constructor(containerEl: any) {}
+	textOnChange?: (value: string) => void
+	dropdownOptions: Array<[string, string]> = []
+	dropdownValue = ''
+	dropdownOnChange?: (value: string) => void
+	constructor(public containerEl: any) {
+		if (containerEl && typeof containerEl === 'object') {
+			containerEl.__lastSetting = this
+			if (Array.isArray(containerEl.__settings)) {
+				containerEl.__settings.push(this)
+			} else {
+				containerEl.__settings = [this]
+			}
+		}
+	}
 	setName(name: string) {
+		;(this as Record<string, unknown>)['name'] = name
 		return this
 	}
 	setDesc(desc: any) {
 		return this
 	}
 	addText(cb: (t: any) => void) {
+		const self = this
 		cb({
-			setValue() {
+			setValue(v: string) {
+				self.inputEl.value = v
 				return this
 			},
 			setPlaceholder() {
 				return this
 			},
-			onChange() {
+			onChange(handler: (value: string) => void) {
+				self.textOnChange = handler
 				return this
 			},
 			inputEl: this.inputEl
@@ -229,14 +275,17 @@ export class Setting {
 		return this
 	}
 	addTextArea(cb: (t: any) => void) {
+		const self = this
 		cb({
-			setValue() {
+			setValue(v: string) {
+				self.inputEl.value = v
 				return this
 			},
 			setPlaceholder() {
 				return this
 			},
-			onChange() {
+			onChange(handler: (value: string) => void) {
+				self.textOnChange = handler
 				return this
 			},
 			inputEl: this.inputEl
@@ -272,14 +321,18 @@ export class Setting {
 		return this
 	}
 	addDropdown(cb: (d: any) => void) {
+		const self = this
 		cb({
-			addOption() {
+			addOption(value: string, display: string) {
+				self.dropdownOptions.push([value, display])
 				return this
 			},
-			setValue() {
+			setValue(value: string) {
+				self.dropdownValue = value
 				return this
 			},
-			onChange() {
+			onChange(handler: (value: string) => void) {
+				self.dropdownOnChange = handler
 				return this
 			}
 		})

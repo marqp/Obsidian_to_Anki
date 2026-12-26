@@ -36,7 +36,12 @@ describe('settingToData configuration parser', () => {
 				'Anki API Key': '',
 				'Sync to AnkiWeb': true,
 				'Delete Removed Notes': true,
-				'Allow Note Type Changes': true
+				'Allow Note Type Changes': true,
+				'Auto-launch Anki': false,
+				'Confirm Before Sync': false,
+				'Local API': false,
+				'Local API Port': 27180,
+				'Local API Token': ''
 			},
 			IGNORED_FILE_GLOBS: ['**/ignored/**'],
 			...overrides
@@ -103,8 +108,8 @@ describe('settingToData configuration parser', () => {
 		vi.spyOn(AnkiConnect, 'invoke').mockResolvedValueOnce([])
 
 		const settings = createMockSettings()
-		delete settings.Defaults['Sync to AnkiWeb']
-		delete settings.Defaults['Allow Note Type Changes']
+		delete (settings.Defaults as Record<string, unknown>)['Sync to AnkiWeb']
+		delete (settings.Defaults as Record<string, unknown>)['Allow Note Type Changes']
 		const result = await settingToData(mockApp, settings, {})
 
 		expect(result.sync_to_ankiweb).toBe(false)
@@ -115,7 +120,7 @@ describe('settingToData configuration parser', () => {
 		vi.spyOn(AnkiConnect, 'invoke').mockResolvedValueOnce([])
 
 		const settings = createMockSettings()
-		delete settings.Defaults['Delete Removed Notes']
+		delete (settings.Defaults as Record<string, unknown>)['Delete Removed Notes']
 		const result = await settingToData(mockApp, settings, {})
 
 		expect(result.delete_removed_notes).toBe(true)
@@ -187,9 +192,28 @@ describe('settingToData configuration parser', () => {
 		settings.Syntax['Begin Note'] = ''
 		const result = await settingToData(mockApp, settings, {})
 
-		// An empty Begin token anchors on a bare newline + capture, so a
-		// well-formed block no longer matches as a note.
+		// An empty Begin token produces a never-matching regex, so a
+		// well-formed block is never matched (and empty markers never wipe cards).
 		expect('START\nBasic\nFront: Q\nBack: A\nEND'.match(result.NOTE_REGEXP)).toBeNull()
+	})
+
+	it('never matches any note ID or text when Delete Note Line or Inline markers are blank', async () => {
+		vi.spyOn(AnkiConnect, 'invoke').mockResolvedValueOnce([])
+
+		const settings = createMockSettings()
+		settings.Syntax['Delete Note Line'] = ''
+		settings.Syntax['Begin Inline Note'] = '   '
+		settings.Syntax['End Inline Note'] = ''
+		settings.Syntax['Target Deck Line'] = ''
+		settings.Syntax['File Tags Line'] = ''
+		settings.Syntax['Frozen Fields Line'] = ''
+		const result = await settingToData(mockApp, settings, {})
+
+		expect('START\nBasic\nFront: Q\nBack: A\n<!--ID: 123-->\nEND'.match(result.EMPTY_REGEXP)).toBeNull()
+		expect('STARTI [Basic] Q Back: A ENDI'.match(result.INLINE_REGEXP)).toBeNull()
+		expect('TARGET DECK: Foo'.match(result.DECK_REGEXP)).toBeNull()
+		expect('FILE TAGS: bar'.match(result.TAG_REGEXP)).toBeNull()
+		expect('FROZEN - Front:\nX'.match(result.FROZEN_REGEXP)).toBeNull()
 	})
 })
 
@@ -232,7 +256,11 @@ describe('settingToData regexp part pinning', () => {
 				'Sync to AnkiWeb': false,
 				'Delete Removed Notes': true,
 				'Allow Note Type Changes': false,
-				'Auto-launch Anki': false
+				'Auto-launch Anki': false,
+				'Confirm Before Sync': false,
+				'Local API': false,
+				'Local API Port': 27180,
+				'Local API Token': ''
 			},
 			IGNORED_FILE_GLOBS: []
 		}
@@ -253,5 +281,18 @@ describe('settingToData regexp part pinning', () => {
 		expect(result.NOTE_REGEXP.flags).toBe('gm')
 		expect(result.EMPTY_REGEXP.flags).toBe('g')
 		expect('START   \nBasic\nFront: Q\nBack: A\nEND   ').toMatchObject(result.NOTE_REGEXP)
+	})
+
+	it('matches Windows CRLF line endings across blocks, decks, tags, frozen fields, and DELETE (ADR 0004)', async () => {
+		vi.spyOn(AnkiConnect, 'invoke').mockResolvedValueOnce([])
+		const result = await settingToData(pinApp, pinSettings(), {})
+
+		const crlfNote = 'START\r\nBasic\r\nFront: Q\r\nBack: A\r\nEND\r\n'
+		expect([...crlfNote.matchAll(result.NOTE_REGEXP)]).toHaveLength(1)
+		expect('TARGET DECK: Cardio\r\n'.match(result.DECK_REGEXP)?.[1]).toBe('Cardio')
+		expect('TARGET DECK\r\nCardio\r\n'.match(result.DECK_REGEXP)?.[1]).toBe('Cardio')
+		expect('FILE TAGS: t1 t2\r\n'.match(result.TAG_REGEXP)?.[1]).toBe('t1 t2')
+		expect('FROZEN - Basic:\r\nFront: X\r\n'.match(result.FROZEN_REGEXP)).toBeTruthy()
+		expect('DELETE\r\n<!--ID: 123-->\r\n'.match(result.EMPTY_REGEXP)).toBeTruthy()
 	})
 })

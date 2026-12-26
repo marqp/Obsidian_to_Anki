@@ -82,7 +82,7 @@ structural diff by design and serve as living documentation:
 
 - `target-deck-move`: the fork routes each card to its nearest `TARGET DECK`
   line (multi-deck per file); upstream assigns the whole file to the first
-  match. Deck routing is fork behavior, covered by the fork's own E2E suite.
+  match. Deck routing is fork behavior, covered by the fork's unit tests.
 - `fence-doc`: a `START...END` block inside a fenced code block still parses
   as a card on both sides today (deliberate NO-GO, see AGENTS.md). If either
   side ever shields fenced code, this fixture will flag the behavior change
@@ -124,6 +124,20 @@ structural diff by design and serve as living documentation:
 
 - **Embed extensions:** the extension of an embed is matched without regard to case, and
   `.webp` counts as an image. Upstream leaves `![[a.JPG]]` and `![[a.webp]]` as literal text.
+
+- **Correctness over upstream legacy bugs (ADR 0004):**
+  - `crlf-trailing`: the fork supports Windows CRLF (`\r\n`) across block, frozen, deck,
+    tag, delete, and ID regexes plus frontmatter boundaries; upstream misses CRLF blocks.
+  - **Code before math:** display/inline code is censored before `$...$` math conversion,
+    preventing shell/code variables like `` `$HOME/$USER` `` from turning into LaTeX math.
+    A single-`$` pair with code between its signs is not math either; `$$...$$` keeps its backticks.
+  - **Obsidian tag extraction (`OBS_TAG_REGEXP`):** tags inside `<code>`/`<pre>`/HTML
+    attributes and non-tag tokens (`##`, `#1`, `#fff` inside tags) are ignored; multiline
+    fields are scanned safely.
+  - **Balanced multi-paragraph `<p>` stripping:** outer `<p>…</p>` is only stripped when
+    the rendered field is a single paragraph (multi-paragraph fields keep balanced tags).
+  - **HTML escaping in links, context, and image attributes:** filenames, link labels,
+    alt texts, and context headings escape `<`/`>`/`&`/`"` instead of emitting raw HTML.
 
 ## Updating the upstream pin
 

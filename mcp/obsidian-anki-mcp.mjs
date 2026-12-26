@@ -81,6 +81,7 @@ const scanReportSchema = {
 	properties: {
 		outcome: { type: 'string' },
 		dryRun: { type: 'boolean' },
+		message: { type: 'string' },
 		filesChanged: { type: 'number' },
 		filesTotal: { type: 'number' },
 		added: { type: 'number' },
@@ -183,7 +184,8 @@ export const TOOLS = [
 				ankiChecked: { type: 'boolean' },
 				byKind: { type: 'object' },
 				issues: issueListSchema,
-				issuesOmitted: { type: 'number' }
+				issuesOmitted: { type: 'number' },
+				issuesByKind: { type: 'object' }
 			},
 			required: ['errors', 'warnings', 'issues']
 		},
@@ -382,6 +384,7 @@ export const TOOLS = [
 		outputSchema: {
 			type: 'object',
 			properties: {
+				deck: { type: 'string' },
 				due: { type: 'number' },
 				suspended: { type: 'number' },
 				leeches: { type: 'number' },
@@ -434,8 +437,12 @@ export const TOOLS = [
 			properties: {
 				candidates: { type: 'number' },
 				ready: { type: 'number' },
+				leftInAnki: { type: 'object' },
 				refused: { type: 'array', items: { type: 'object' } },
 				files: { type: 'array', items: { type: 'object' } },
+				imageCount: { type: 'number' },
+				externalImages: { type: 'number' },
+				cosmeticChanges: { type: 'object' },
 				structuralErrors: { type: 'number' }
 			},
 			required: ['candidates', 'ready', 'refused', 'files', 'structuralErrors']
@@ -452,7 +459,9 @@ export const TOOLS = [
 			properties: {
 				noteIds: {
 					type: 'array',
-					items: { type: 'number' },
+					items: { type: 'integer' },
+					minItems: 1,
+					maxItems: MAX_PAGE,
 					description:
 						'Up to 100 note IDs. Omit to compare every Image Occlusion note. Required with `apply`.'
 				},
@@ -504,7 +513,8 @@ export const TOOLS = [
 
 /** Only loopback targets: the token must never be sent to another host. */
 export function resolveBaseUrl(raw) {
-	const url = new URL(raw ?? DEFAULT_URL)
+	const value = typeof raw === 'string' && raw.trim() !== '' ? raw : DEFAULT_URL
+	const url = new URL(value)
 	if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname)) {
 		throw new Error(`OBSIDIAN_ANKI_URL must be http://127.0.0.1:<port> or http://localhost:<port> (got ${raw}).`)
 	}
@@ -518,9 +528,9 @@ function textResult(value, isError = false) {
 	}
 }
 
-/** A successful reply: the JSON as text, plus structured for clients that read it. */
-function dataResult(value) {
-	return { ...textResult(value), structuredContent: value }
+/** A successful reply: the JSON as text, plus structured for clients that negotiated it. */
+function dataResult(value, includeStructured = true) {
+	return includeStructured ? { ...textResult(value), structuredContent: value } : textResult(value)
 }
 
 function countByKind(items) {
@@ -599,8 +609,9 @@ function explainHttpFailure(status, body, baseUrl) {
  */
 export function createHandler({ env = process.env, fetchImpl = fetch } = {}) {
 	let negotiatedProtocol
+	const inFlight = new Map()
 
-	async function callTool(name, args) {
+	async function callTool(name, args, requestId) {
 		const tool = TOOLS.find((t) => t.name === name)
 		if (!tool) {
 			return textResult(`Unknown tool: ${name}`, true)
@@ -619,40 +630,64 @@ export function createHandler({ env = process.env, fetchImpl = fetch } = {}) {
 			return textResult(error.message, true)
 		}
 		const { method, route, body, timeoutMs } = tool.request(args ?? {})
+		const controller = new AbortController()
+		if (requestId !== undefined) {
+			inFlight.set(requestId, controller)
+		}
+		const timeoutSignal = AbortSignal.timeout(timeoutMs)
+		const signal =
+			typeof AbortSignal.any === 'function' ? AbortSignal.any([controller.signal, timeoutSignal]) : timeoutSignal
 		let response
 		try {
 			response = await fetchImpl(`${baseUrl}${route}`, {
 				method,
+				redirect: 'error',
 				headers: {
 					Authorization: `Bearer ${token}`,
 					...(body === undefined ? {} : { 'Content-Type': 'application/json' })
 				},
 				body: body === undefined ? undefined : JSON.stringify(body),
-				signal: AbortSignal.timeout(timeoutMs)
+				signal
 			})
 		} catch (error) {
-			const timedOut = error?.name === 'TimeoutError'
+			const timedOut = error?.name === 'TimeoutError' || timeoutSignal.aborted
+			if (controller.signal.aborted && !timedOut) {
+				return textResult('Request cancelled.', true)
+			}
 			return textResult(
 				timedOut
 					? `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Obsidian. The scan may still be running; check anki_status later.`
 					: `Cannot reach the plugin API at ${baseUrl}. Is Obsidian running with "Local API" enabled in the plugin settings? (${error?.cause?.code ?? error?.message})`,
 				true
 			)
+		} finally {
+			if (requestId !== undefined) {
+				inFlight.delete(requestId)
+			}
 		}
 		let payload
+		let invalidJson = false
 		try {
 			payload = await response.json()
 		} catch {
 			payload = undefined
+			invalidJson = true
 		}
 		if (!response.ok) {
 			// A busy/aborted scan still carries a useful report; show the explanation first.
 			return textResult(explainHttpFailure(response.status, payload, baseUrl), true)
 		}
-		return dataResult(trimReport(withVersionWarning(payload)))
+		if (invalidJson || payload === undefined) {
+			return textResult(
+				`Plugin API at ${baseUrl}${route} returned a non-JSON response. Check that Obsidian's Local API is listening on this port.`,
+				true
+			)
+		}
+		const includeStructured = negotiatedProtocol === undefined || negotiatedProtocol === STRUCTURED_OUTPUT_PROTOCOL
+		return dataResult(trimReport(withVersionWarning(payload)), includeStructured)
 	}
 
-	return async function handle(message) {
+	async function handle(message) {
 		if (typeof message !== 'object' || message === null || Array.isArray(message)) {
 			return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }
 		}
@@ -661,6 +696,9 @@ export function createHandler({ env = process.env, fetchImpl = fetch } = {}) {
 		const ok = (result) => (isNotification ? undefined : { jsonrpc: '2.0', id, result })
 		const fail = (code, text) =>
 			isNotification ? undefined : { jsonrpc: '2.0', id, error: { code, message: text } }
+		if (typeof method !== 'string') {
+			return fail(-32600, 'Invalid Request: method must be a string')
+		}
 
 		switch (method) {
 			case 'initialize': {
@@ -691,18 +729,42 @@ export function createHandler({ env = process.env, fetchImpl = fetch } = {}) {
 				if (typeof params?.name !== 'string') {
 					return fail(-32602, 'tools/call requires a tool name')
 				}
-				return ok(await callTool(params.name, params.arguments))
+				return ok(await callTool(params.name, params.arguments, id))
+			case 'notifications/cancelled': {
+				const targetId = params?.requestId
+				if (targetId !== undefined) {
+					inFlight.get(targetId)?.abort()
+				}
+				return undefined
+			}
 			default:
-				// notifications/initialized, notifications/cancelled, ... need no reply.
-				return method?.startsWith('notifications/') ? undefined : fail(-32601, `Method not found: ${method}`)
+				// notifications/initialized, ... need no reply.
+				return method.startsWith('notifications/') ? undefined : fail(-32601, `Method not found: ${method}`)
 		}
 	}
+
+	handle.abortAll = () => {
+		for (const controller of inFlight.values()) {
+			controller.abort()
+		}
+		inFlight.clear()
+	}
+
+	return handle
 }
 
 /** Newline-delimited JSON-RPC over stdin/stdout (MCP stdio transport). */
 export function runStdio(handle = createHandler(), input = process.stdin, output = process.stdout) {
 	const lines = createInterface({ input })
-	const write = (message) => output.write(`${JSON.stringify(message)}\n`)
+	output.on?.('error', () => undefined)
+	const write = (message) => {
+		if (!output.destroyed && !output.writableEnded) {
+			output.write(`${JSON.stringify(message)}\n`)
+		}
+	}
+	lines.on('close', () => {
+		handle.abortAll?.()
+	})
 	lines.on('line', (line) => {
 		if (line.trim() === '') {
 			return
@@ -715,9 +777,18 @@ export function runStdio(handle = createHandler(), input = process.stdin, output
 				write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
 				return
 			}
-			const reply = await handle(message)
-			if (reply !== undefined) {
-				write(reply)
+			try {
+				const reply = await handle(message)
+				if (reply !== undefined) {
+					write(reply)
+				}
+			} catch (error) {
+				const id = typeof message === 'object' && message !== null && 'id' in message ? message.id : null
+				write({
+					jsonrpc: '2.0',
+					id,
+					error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error' }
+				})
 			}
 		})()
 	})
@@ -726,5 +797,12 @@ export function runStdio(handle = createHandler(), input = process.stdin, output
 const invokedDirectly =
 	process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 if (invokedDirectly) {
-	runStdio()
+	const handle = createHandler()
+	for (const signal of ['SIGINT', 'SIGTERM']) {
+		process.on(signal, () => {
+			handle.abortAll?.()
+			process.exit(0)
+		})
+	}
+	runStdio(handle)
 }

@@ -2,9 +2,9 @@
 
 > Based on the [upstream wiki](https://github.com/ObsidianToAnki/Obsidian_to_Anki/wiki)
 > (© Pseudonium), updated for every setting this fork added. Defaults shown are
-> the plugin's (`main.ts` `getDefaultSettings`); the legacy
-> `obsidian_to_anki_config.ini` sample kept tracked uses `False`/`True`
-> (`CurlyCloze = False` there).
+> the plugin's (`src/defaults-meta.ts` + `src/ui/settings-migration.ts`); the inert
+> legacy `obsidian_to_anki_config.ini` sample kept tracked at the repo root is not
+> read by the plugin.
 
 Settings open under `Obsidian_to_Anki settings (marqp fork)` with four tabs:
 **General** (defaults), **Notes** (note-type table + syntax), **Folders**
@@ -50,19 +50,21 @@ it is reopened.
 `End Inline Note` (`ENDI`), `Target Deck Line` (`TARGET DECK`, also
 `TARGET DECK: X`), `File Tags Line` (`FILE TAGS`, also `FILE TAGS: x`),
 `Delete Note Line` (`DELETE`), `Frozen Fields Line` (`FROZEN`).
-Markers match whole lines; this fork tolerates trailing spaces after
-`START`/`END`. See [notes](./notes.md).
+Markers match whole lines; this fork tolerates CRLF line endings and trailing
+spaces after `START`/`END`. Blank or whitespace-only markers are refused in
+Settings so a syntax delimiter cannot be accidentally emptied. See [notes](./notes.md).
 
 ## Tables and folders
 
-- Note-type table: fields, file-link field, context field per model
-  (`Regenerate Note Type Table` re-reads `modelFieldNames` after adding models in Anki).
+- Note-type table: custom regexp, file-link field (`(None)` disables), and context
+  field (`(None)` disables) per model.
 - `CUSTOM_REGEXPS`: one regexp per note type (see [regex](./regex.md)).
-- `FOLDER_DECKS` / `FOLDER_TAGS`: per-folder deck and inherited tags (plugin only).
+- `FOLDER_DECKS` / `FOLDER_TAGS`: per-folder deck and inherited tags.
 - `IGNORED_FILE_GLOBS` (default `**/*.excalidraw.md`): one glob per line
   (`Template/**`, `**/private/**`, `[Pp]rivate*/**`; test at globster.xyz).
 
 ## Buttons
 
-`Test AnkiConnect Connection` (endpoint classification),
+`Regenerate Note Type Table` (re-reads `modelNames`/`modelFieldNames` from Anki and
+updates the table), `Test AnkiConnect Connection` (endpoint classification),
 `Clear Media Cache` (force re-upload), `Clear File Hash Cache` (force full rescan).

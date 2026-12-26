@@ -3,16 +3,8 @@
 import { FROZEN_FIELDS_DICT } from './interfaces/field-interface'
 import { AnkiConnectNote, AnkiConnectNoteAndID, ParsedNote } from './interfaces/note-interface'
 import { FileData } from './interfaces/settings-interface'
-import {
-	Note,
-	InlineNote,
-	RegexNote,
-	AbstractNote,
-	isImageOcclusion,
-	TAG_SEP,
-	ID_REGEXP_STR,
-	TAG_REGEXP_STR
-} from './note'
+import { Note, InlineNote, RegexNote, AbstractNote, isImageOcclusion, TAG_SEP } from './note'
+import { compileCustomRegexp } from './setting-to-data'
 import { getFileContentHash } from './scan-optimizations'
 import * as AnkiConnect from './anki'
 import * as c from './constants'
@@ -95,9 +87,156 @@ function existingIdIn(noteText: string): number | undefined {
 	return match ? parseInt(match[1], 10) : undefined
 }
 
-/** 1-based line of a character offset. */
-function lineAt(text: string, position: number): number {
-	return text.slice(0, position).split('\n').length
+/** Line-start offsets for O(log L) offset->line lookup across repeated calls on one file. */
+export function buildLineOffsets(text: string): number[] {
+	const offsets = [0]
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 10) {
+			offsets.push(i + 1)
+		}
+	}
+	return offsets
+}
+
+/** 1-based line number of `position` using precomputed `buildLineOffsets(text)`. */
+export function lineAtOffset(offsets: readonly number[], position: number): number {
+	let lo = 0
+	let hi = offsets.length - 1
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1
+		if (offsets[mid] <= position) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo + 1
+}
+
+/** Merge overlapping/adjacent half-open intervals for O(log K) point containment checks. */
+function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
+	if (intervals.length <= 1) {
+		return intervals
+	}
+	const sorted = [...intervals].sort((a, b) => a[0] - b[0])
+	const merged: Array<[number, number]> = [sorted[0]]
+	for (let i = 1; i < sorted.length; i++) {
+		const [start, end] = sorted[i]
+		const last = merged[merged.length - 1]
+		if (start <= last[1]) {
+			if (end > last[1]) {
+				last[1] = end
+			}
+		} else {
+			merged.push([start, end])
+		}
+	}
+	return merged
+}
+
+/** True when `position` falls inside any half-open interval `[start, end)` of `merged`. */
+function pointInMergedIntervals(position: number, merged: ReadonlyArray<[number, number]>): boolean {
+	let lo = 0
+	let hi = merged.length - 1
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1
+		const [start, end] = merged[mid]
+		if (position < start) {
+			hi = mid - 1
+		} else if (position >= end) {
+			lo = mid + 1
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+/**
+ * Fast, allocation-light extraction of live Anki note IDs from raw Markdown text.
+ * Excludes IDs consumed by explicit DELETE lines and IDs inside closed fenced code blocks.
+ * The primary parser does not shield fences, so an ID that identifies a block matched by
+ * `blockRegexps` is live wherever the block sits, and an unclosed fence hides nothing:
+ * missing a live ID here would delete a note and its review history.
+ * Used both by AllFile.getNoteIdsInFile() and FileManager.withoutIdsElsewhere().
+ */
+export function extractLiveNoteIds(
+	content: string,
+	emptyRegexp: RegExp,
+	blockRegexps: readonly RegExp[] = []
+): number[] {
+	if (!content.includes('ID: ')) {
+		return []
+	}
+	const deleted = mergeIntervals(spans(emptyRegexp, content))
+	const fenced = fencedCodeSpans(content, true)
+	const blockIds = fenced.length === 0 ? [] : mergeIntervals(blockRegexps.flatMap((re) => blockIdSpans(re, content)))
+	const ids: number[] = []
+	for (const match of content.matchAll(/(?:<!--)?ID: (\d+)/g)) {
+		const position = match.index ?? 0
+		if (pointInMergedIntervals(position, deleted)) {
+			continue
+		}
+		if (pointInMergedIntervals(position, fenced) && !pointInMergedIntervals(position, blockIds)) {
+			continue
+		}
+		ids.push(parseInt(match[1], 10))
+	}
+	return ids
+}
+
+/** Spans of the last line of each block's body, the only place the parser reads its ID from. */
+function blockIdSpans(pattern: RegExp, text: string): Array<[number, number]> {
+	return Array.from(text.matchAll(pattern), (match): [number, number] => {
+		const body = (match[1] ?? '').trimEnd()
+		const bodyStart = match.index + match[0].indexOf(match[1] ?? '')
+		return [bodyStart + body.lastIndexOf('\n') + 1, bodyStart + body.length]
+	})
+}
+
+/**
+ * Line-by-line CommonMark fenced code block spans (` ``` ` or `~~~`, length >= 3).
+ * Unlike a non-contextual `/```[\s\S]*?```/g` regex, inline multi-backtick spans
+ * (e.g. `` ```` ``` ```` ``) never open a fence and an unclosed fence never pairs
+ * with the opening fence of a later block to invert intervening card ranges.
+ * `closedOnly` leaves out a fence that is never closed.
+ */
+export function fencedCodeSpans(text: string, closedOnly = false): Array<[number, number]> {
+	const result: Array<[number, number]> = []
+	let openChar = ''
+	let openLen = 0
+	let openStart = -1
+	let offset = 0
+	const lines = text.split('\n')
+	for (let i = 0; i < lines.length; i++) {
+		const rawLine = lines[i]
+		const lineEnd = offset + rawLine.length + (i + 1 < lines.length ? 1 : 0)
+		const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+		if (openStart === -1) {
+			const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+			if (openMatch) {
+				const fence = openMatch[1]
+				const info = openMatch[2]
+				// CommonMark: backtick fence info strings cannot contain backticks.
+				if (fence[0] !== '`' || !info.includes('`')) {
+					openChar = fence[0]
+					openLen = fence.length
+					openStart = offset
+				}
+			}
+		} else {
+			const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+			if (closeMatch && closeMatch[1][0] === openChar && closeMatch[1].length >= openLen) {
+				result.push([openStart, lineEnd])
+				openStart = -1
+			}
+		}
+		offset = lineEnd
+	}
+	if (openStart !== -1 && !closedOnly) {
+		result.push([openStart, text.length])
+	}
+	return result
 }
 
 function spans(pattern: RegExp, text: string): Array<[number, number]> {
@@ -110,6 +249,52 @@ function spans(pattern: RegExp, text: string): Array<[number, number]> {
 	return output
 }
 
+interface SpanIndex {
+	sorted: Array<[number, number]>
+	prefixMaxEnd: number[]
+}
+
+function buildSpanIndex(rawSpans: ReadonlyArray<[number, number]>): SpanIndex {
+	const sorted = [...rawSpans].sort((a, b) => a[0] - b[0])
+	const prefixMaxEnd = new Array<number>(sorted.length)
+	let maxEnd = -Infinity
+	for (let i = 0; i < sorted.length; i++) {
+		if (sorted[i][1] > maxEnd) {
+			maxEnd = sorted[i][1]
+		}
+		prefixMaxEnd[i] = maxEnd
+	}
+	return { sorted, prefixMaxEnd }
+}
+
+/** Exact O(log K) equivalent of `spans.some(el => span[0] >= el[0] - 1 && span[1] <= el[1] + 1)`. */
+function containedInIndex(span: [number, number], index: SpanIndex): boolean {
+	const { sorted, prefixMaxEnd } = index
+	if (sorted.length === 0) {
+		return false
+	}
+	const maxStart = span[0] + 1
+	const minEnd = span[1] - 1
+	let lo = 0
+	let hi = sorted.length - 1
+	let right = -1
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1
+		if (sorted[mid][0] <= maxStart) {
+			right = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	for (let i = right; i >= 0 && prefixMaxEnd[i] >= minEnd; i--) {
+		if (sorted[i][1] >= minEnd) {
+			return true
+		}
+	}
+	return false
+}
+
 function contained_in(span: [number, number], spans: Array<[number, number]>): boolean {
 	/*Return whether span is contained in spans (+- 1 leeway)*/
 	return spans.some((element) => span[0] >= element[0] - 1 && span[1] <= element[1] + 1)
@@ -118,11 +303,29 @@ function contained_in(span: [number, number], spans: Array<[number, number]>): b
 function* findignore(
 	pattern: RegExp,
 	text: string,
-	ignore_spans: Array<[number, number]>
+	ignore_spans: Array<[number, number]>,
+	index?: SpanIndex,
+	tailStart?: number
 ): IterableIterator<RegExpMatchArray> {
 	const matches = text.matchAll(pattern)
 	for (const match of matches) {
-		if (!contained_in([match.index, match.index + match[0].length], ignore_spans)) {
+		const span: [number, number] = [match.index, match.index + match[0].length]
+		if (index !== undefined && tailStart !== undefined) {
+			if (containedInIndex(span, index)) {
+				continue
+			}
+			let hitTail = false
+			for (let i = tailStart; i < ignore_spans.length; i++) {
+				const el = ignore_spans[i]
+				if (span[0] >= el[0] - 1 && span[1] <= el[1] + 1) {
+					hitTail = true
+					break
+				}
+			}
+			if (!hitTail) {
+				yield match
+			}
+		} else if (!contained_in(span, ignore_spans)) {
 			yield match
 		}
 	}
@@ -215,11 +418,10 @@ abstract class AbstractFile {
 			return
 		}
 
-		// Detect frontmatter: must start at position 0 with ---
-		const firstSep = this.file.indexOf('---')
-		const secondSep = firstSep === 0 ? this.file.indexOf('---', 3) : -1
+		// Detect YAML frontmatter at start of file (tolerating optional UTF-8 BOM and CRLF).
+		const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(this.file)
 		const deckPos: number = firstMatch.index ?? 0
-		const firstMatchInFrontmatter = firstSep === 0 && secondSep !== -1 && deckPos > firstSep && deckPos < secondSep
+		const firstMatchInFrontmatter = fmMatch !== null && deckPos > 0 && deckPos < fmMatch[0].length
 
 		if (firstMatchInFrontmatter) {
 			// Frontmatter lock: all cards go to the frontmatter deck, body lines ignored
@@ -265,23 +467,13 @@ abstract class AbstractFile {
 	 * Note IDs present in the file text, used for orphan tracking.
 	 * IDs consumed by an explicit DELETE line are excluded: those notes are
 	 * being removed on purpose, so they must not count as "still present".
-	 * IDs inside fenced code blocks are excluded too: a doc example such as
-	 * ```<!--ID: 999-->``` must not shield a phantom note from deletion.
+	 * IDs inside closed fenced code blocks are excluded too: a doc example such as
+	 * ```<!--ID: 999-->``` must not shield a phantom note from deletion. The ID of a
+	 * whole START...END block counts even there, because the parser syncs that block.
 	 * (Parser shielding itself is a deliberate NO-GO — see AGENTS.md.)
 	 */
 	getNoteIdsInFile(): number[] {
-		const deleteSpans = spans(this.data.EMPTY_REGEXP, this.file)
-		const fenceSpans = spans(c.OBS_DISPLAY_CODE_REGEXP, this.file)
-		const ignore = deleteSpans.concat(fenceSpans)
-		const ids: number[] = []
-		for (const match of this.file.matchAll(/(?:<!--)?ID: (\d+)/g)) {
-			const position = match.index ?? 0
-			if (ignore.some(([start, end]) => position >= start && position < end)) {
-				continue
-			}
-			ids.push(parseInt(match[1], 10))
-		}
-		return ids
+		return extractLiveNoteIds(this.file, this.data.EMPTY_REGEXP, [this.data.NOTE_REGEXP, this.data.INLINE_REGEXP])
 	}
 
 	abstract scanFile(): void
@@ -315,11 +507,13 @@ abstract class AbstractFile {
 			currentContext = currentContext.slice(0, insert_index)
 			currentContext.push(currentHeading)
 		}
+		const escapeSegment = (segment: string): string =>
+			segment.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 		const heading_strs: string[] = []
 		for (const contextHeading of currentContext) {
-			heading_strs.push(contextHeading.heading)
+			heading_strs.push(escapeSegment(contextHeading.heading))
 		}
-		const result_arr: string[] = [result]
+		const result_arr: string[] = [escapeSegment(result)]
 		result_arr.push(...heading_strs)
 		return result_arr.join(' > ')
 	}
@@ -347,8 +541,8 @@ abstract class AbstractFile {
 	 * fields and tags into one action per note (AnkiConnect >= updateNote);
 	 * false keeps the legacy updateNoteFields-only batch.
 	 */
-	getNoteUpdates(useUpdateNote: boolean): AnkiConnect.AnkiConnectRequest {
-		return buildNoteUpdates(this.notes_to_edit, useUpdateNote, (parsed) => this.noteTagsFor(parsed))
+	getNoteUpdates(useUpdateNote: boolean, skipIds?: ReadonlySet<number>): AnkiConnect.AnkiConnectRequest {
+		return buildNoteUpdates(this.notes_to_edit, useUpdateNote, (parsed) => this.noteTagsFor(parsed), skipIds)
 	}
 
 	/** Tags an existing note should carry in Anki: note tags plus file-level tags. */
@@ -388,8 +582,12 @@ abstract class AbstractFile {
 		return groupTargetDecks(this.frontmatter_has_deck, this.target_deck, this.card_ids, this.note_edit_deck_map)
 	}
 
-	getUpdateTags(): AnkiConnect.AnkiConnectRequest {
-		return buildUpdateTags(this.notes_to_edit, (parsed) => joinedNoteTags(parsed.note.tags, this.global_tags))
+	getUpdateTags(skipIds?: ReadonlySet<number>): AnkiConnect.AnkiConnectRequest {
+		return buildUpdateTags(
+			this.notes_to_edit,
+			(parsed) => joinedNoteTags(parsed.note.tags, this.global_tags),
+			skipIds
+		)
 	}
 }
 
@@ -410,6 +608,15 @@ export class AllFile extends AbstractFile {
 	private editedIds = new Set<number>()
 	/** Offset of the block carrying each edited note ID. */
 	private editStarts = new Map<number, number>()
+	/** Lazily computed line-start offsets for O(log L) lineAt lookups. */
+	private lineOffsets?: number[]
+
+	private lineOf(position: number): number {
+		if (this.lineOffsets === undefined) {
+			this.lineOffsets = buildLineOffsets(this.file)
+		}
+		return lineAtOffset(this.lineOffsets, position)
+	}
 
 	constructor(file_contents: string, path: string, url: string, data: FileData, file_cache: CachedMetadata) {
 		super(file_contents, path, url, data, file_cache)
@@ -498,13 +705,13 @@ export class AllFile extends AbstractFile {
 	/** 1-based line of the block behind `all_notes_to_add[index]`. */
 	addedNoteLine(index: number): number | undefined {
 		const start = this.pendingAdds[index]?.start
-		return start === undefined ? undefined : lineAt(this.file, start)
+		return start === undefined ? undefined : this.lineOf(start)
 	}
 
 	/** 1-based line of the block carrying this note ID (the last one, if repeated). */
 	editedNoteLine(noteId: number): number | undefined {
 		const start = this.editStarts.get(noteId)
-		return start === undefined ? undefined : lineAt(this.file, start)
+		return start === undefined ? undefined : this.lineOf(start)
 	}
 
 	private addParseIssue(
@@ -518,7 +725,7 @@ export class AllFile extends AbstractFile {
 			file: this.path,
 			kind,
 			error,
-			line: lineAt(this.file, position),
+			line: this.lineOf(position),
 			snippet: issueSnippet(noteText),
 			...(noteId === undefined ? {} : { noteId })
 		})
@@ -662,66 +869,127 @@ export class AllFile extends AbstractFile {
 		//Search the file for regex matches
 		//ignoring matches inside ignore_spans,
 		//and adding any matches to ignore_spans.
-		const warnUnknownId = (identifier: number | null): void => {
+		const reportUnknownId = (identifier: number | null, position: number, noteText: string): void => {
 			console.warn('Note with id', identifier, ' in file ', this.path, ' does not exist in Anki!')
+			this.addParseIssue(
+				'stale-note-id',
+				position,
+				noteText,
+				`Note ${identifier} does not exist in Anki, so this block was not synced. Remove its ID line to create the note again.`,
+				identifier ?? undefined
+			)
 		}
-		for (const search_id of [true, false]) {
-			for (const search_tags of [true, false]) {
-				const id_str = search_id ? ID_REGEXP_STR : ''
-				const tag_str = search_tags ? TAG_REGEXP_STR : ''
-				const regexp: RegExp = new RegExp(regexp_str + tag_str + id_str, 'gm')
-				for (const match of findignore(regexp, this.file, this.ignore_spans)) {
-					const matchPos: number = match.index ?? 0
-					this.ignore_spans.push([matchPos, matchPos + match[0].length])
-					const parsed: ParsedNote = new RegexNote(
-						match,
-						note_type,
-						this.data.fields_dict,
-						search_tags,
-						search_id,
-						this.data.curly_cloze,
-						this.data.highlights_to_cloze,
-						this.formatter
-					).parse(
-						this.getDeckForPosition(matchPos),
-						this.url,
-						this.frozen_fields_dict,
-						this.data,
-						this.data.add_context ? this.getContextAtIndex(matchPos) : ''
-					)
-					if (search_id) {
-						const consumed = this.resolveParsed(parsed, {
-							onNew: warnUnknownId,
-							onUnknownId: warnUnknownId,
-							onEdit: () => {
-								this.notes_to_edit.push(parsed)
-							}
-						})
-						if (!consumed) {
-							// This means it wasn't actually a note! So we should remove it from ignore_spans
-							this.ignore_spans.pop()
-						}
-						continue
-					}
-					// Without an ID group every match is a fresh note, unless it
-					// is a Cloze with no deletion: that one is not a note at all.
+		const compiled = this.data.compiled_custom_regexps?.get(note_type) ?? compileCustomRegexp(regexp_str)
+		if (compiled.error !== undefined) {
+			console.warn(`Invalid custom regexp for "${note_type}" in file ${this.path}:`, compiled.error)
+			this.addParseIssue(
+				'invalid-custom-regexp',
+				0,
+				regexp_str,
+				`Invalid custom regular expression for "${note_type}": ${compiled.error}`
+			)
+			return
+		}
+		for (const { searchId: search_id, searchTags: search_tags, regexp } of compiled.variants) {
+			const spanIndex = buildSpanIndex(this.ignore_spans)
+			const tailStart = this.ignore_spans.length
+			for (const match of findignore(regexp, this.file, this.ignore_spans, spanIndex, tailStart)) {
+				const matchPos: number = match.index ?? 0
+				this.ignore_spans.push([matchPos, matchPos + match[0].length])
+				const parsed: ParsedNote = new RegexNote(
+					match,
+					note_type,
+					this.data.fields_dict,
+					search_tags,
+					search_id,
+					this.data.curly_cloze,
+					this.data.highlights_to_cloze,
+					this.formatter
+				).parse(
+					this.getDeckForPosition(matchPos),
+					this.url,
+					this.frozen_fields_dict,
+					this.data,
+					this.data.add_context ? this.getContextAtIndex(matchPos) : ''
+				)
+				if (this.refuseMissingImage(parsed, match[0], matchPos)) {
+					continue
+				}
+				if (search_id) {
 					const consumed = this.resolveParsed(parsed, {
-						onNew: () => {
-							parsed.note.tags.push(...this.global_tags.split(TAG_SEP))
-							this.regex_notes_to_add.push(parsed.note)
-							this.pendingAdds.push({
-								position: matchPos + match[0].length,
-								kind: 'regex',
-								start: matchPos
-							})
+						onNew: (identifier) => reportUnknownId(identifier, matchPos, match[0]),
+						onUnknownId: (identifier) => reportUnknownId(identifier, matchPos, match[0]),
+						onUnknownType: () => {
+							console.warn('Did not recognise note type ', parsed.note.modelName, ' in file ', this.path)
+							this.addParseIssue(
+								'unknown-note-type',
+								matchPos,
+								match[0],
+								`Unknown note type "${parsed.note.modelName}": the note was not sent to Anki. If the type is new, refresh the note type table in the plugin settings.`
+							)
 						},
-						onUnknownId: () => undefined,
-						onEdit: () => undefined
+						onClozeError: () => {
+							if (parsed.identifier != null && this.data.EXISTING_IDS.has(parsed.identifier)) {
+								this.addParseIssue(
+									'cloze-without-deletions',
+									matchPos,
+									match[0],
+									isImageOcclusion(parsed.note.modelName)
+										? `Image Occlusion note was not sent to Anki: ${occlusionProblem(Object.values(parsed.note.fields))}.`
+										: 'Cloze note has no cloze deletions, so it was not sent to Anki. Add a deletion or change its type.',
+									parsed.identifier
+								)
+							}
+						},
+						onEdit: () => {
+							const noteId = parsed.identifier as number
+							if (this.editedIds.has(noteId)) {
+								this.addParseIssue(
+									'duplicate-note-id',
+									matchPos,
+									match[0],
+									`Note ID ${noteId} is used by more than one block in this file, so they overwrite the same Anki note. Remove the ID line from the block that should become its own card.`,
+									noteId
+								)
+							}
+							this.editedIds.add(noteId)
+							this.editStarts.set(noteId, matchPos)
+							this.notes_to_edit.push(parsed)
+						}
 					})
 					if (!consumed) {
 						// This means it wasn't actually a note! So we should remove it from ignore_spans
 						this.ignore_spans.pop()
 					}
+					continue
+				}
+				// Without an ID group every match is a fresh note, unless it
+				// is a Cloze with no deletion: that one is not a note at all.
+				const consumed = this.resolveParsed(parsed, {
+					onNew: () => {
+						parsed.note.tags.push(...this.global_tags.split(TAG_SEP))
+						this.regex_notes_to_add.push(parsed.note)
+						this.pendingAdds.push({
+							position: matchPos + match[0].length,
+							kind: 'regex',
+							start: matchPos
+						})
+					},
+					onUnknownType: () => {
+						console.warn('Did not recognise note type ', parsed.note.modelName, ' in file ', this.path)
+						this.addParseIssue(
+							'unknown-note-type',
+							matchPos,
+							match[0],
+							`Unknown note type "${parsed.note.modelName}": the note was not sent to Anki. If the type is new, refresh the note type table in the plugin settings.`
+						)
+					},
+					onUnknownId: () => undefined,
+					onEdit: () => undefined
+				})
+				if (!consumed) {
+					// This means it wasn't actually a note! So we should remove it from ignore_spans
+					this.ignore_spans.pop()
 				}
 			}
 		}
@@ -762,6 +1030,9 @@ export class AllFile extends AbstractFile {
 				inserts.push([add.position, id_to_str(identifier, false, this.data.comment)])
 			}
 		})
+		if (inserts.length === 0) {
+			return
+		}
 		this.file = string_insert(this.file, inserts)
 		this.fix_newline_ids()
 	}

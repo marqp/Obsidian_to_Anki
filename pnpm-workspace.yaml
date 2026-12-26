@@ -1,6 +1,4 @@
 allowBuilds:
   esbuild: true
-minimumReleaseAgeExclude:
-  - '@types/node@26.6.0'
 patchedDependencies:
   '@stryker-mutator/vitest-runner@10.0.0': patches/@stryker-mutator__vitest-runner.patch

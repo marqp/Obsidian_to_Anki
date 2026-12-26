@@ -224,4 +224,83 @@ describe('FormatConverter.format highlights flag', () => {
 		const formatter = createFormatter()
 		expect(formatter.format('==hi==', true, true)).toContain('{{c1::hi}}')
 	})
+
+	it('preserves $ variables inside fenced and inline code (ADR 0004)', () => {
+		const formatter = createFormatter()
+		const bash = formatter.format('```bash\necho "$HOME/$USER"\n```', false, false)
+		expect(bash).toContain('$HOME')
+		expect(bash).toContain('$USER')
+		expect(bash).not.toContain('\\(')
+
+		const inline = formatter.format('Use `$a` and `$b` here', false, false)
+		expect(inline).toContain('<code>$a</code>')
+		expect(inline).toContain('<code>$b</code>')
+	})
+
+	it('never crashes decensor on bare URLs with two $ signs or literal OBSTOANKIMATH', () => {
+		const formatter = createFormatter()
+		expect(() => formatter.format('https://site.com/p?min=$5&max=$10', false, false)).not.toThrow()
+		expect(formatter.format('Literal OBSTOANKIMATH text', false, false)).toContain('OBSTOANKIMATH')
+	})
+
+	it('keeps outer <p> tags balanced for multi-paragraph fields (ADR 0004)', () => {
+		const formatter = createFormatter()
+		const multi = formatter.format('Para 1\n\nPara 2', false, false)
+		expect(multi).toBe('<p>Para 1</p>\n<p>Para 2</p>')
+		expect(formatter.format('Single para', false, false)).toBe('Single para')
+	})
+
+	it('preserves dots in filenames and escapes HTML in file link, alt, and links', () => {
+		const formatter = new FormatConverter(
+			{
+				embeds: [{ original: '![[a.png|x"y]]', link: 'a.png', displayText: 'x"y' }],
+				links: [{ original: '[[Note|A<B]]', link: 'Note', displayText: 'A<B' }]
+			} as never,
+			'test-vault'
+		)
+		const note = { fields: { Front: 'Q' } } as never
+		formatter.format_note_with_url(
+			note,
+			'obsidian://open?vault=test-vault&file=' + encodeURIComponent('Ch 1.2 & Intro.md'),
+			'Front'
+		)
+		expect((note as { fields: Record<string, string> }).fields['Front']).toContain(
+			'>Obsidian - Ch 1.2 &amp; Intro</a>'
+		)
+		const formatted = formatter.format('![[a.png|x"y]] [[Note|A<B]]', false, false)
+		expect(formatted).toContain('alt="x&quot;y"')
+		expect(formatted).toContain('>A&lt;B</a>')
+	})
+
+	it('handles out-of-range numeric entities and plaintext code fences safely', () => {
+		const formatter = createFormatter()
+		expect(() => formatter.format('```\n&#9999999;\n```', false, false)).not.toThrow()
+		const plain = formatter.format('```plaintext\nSELECT a FROM b;\n```', false, false)
+		expect(plain).toContain('SELECT a FROM b;')
+		expect(plain).not.toContain('hljs-keyword')
+	})
+})
+
+describe('FormatConverter: code and math in one field', () => {
+	const format = (text: string) => createFormatter().format(text, false, false)
+
+	it('keeps code between two prices as code', () => {
+		const html = format('US$5, `echo` and US$6')
+		expect(html).toContain('<code>echo</code>')
+		expect(html).toContain('US$5')
+		expect(html).toContain('US$6')
+		expect(format('US$5\n```\nls\n```\nand US$6')).toContain('ls')
+	})
+
+	it('restores backticks that belong to a formula, and the right code after it', () => {
+		const html = format('`one` $$\\text{`a`}$$ then `two`')
+		expect(html).toContain('<code>one</code>')
+		expect(html).toContain('\\[\\text{`a`}\\]')
+		expect(html).toContain('<code>two</code>')
+	})
+
+	it('renders math inside underscore emphasis', () => {
+		expect(format('_dose $x$ high_ end')).toBe('<em>dose \\(x\\) high</em> end')
+		expect(format('_$x$_')).toBe('<em>\\(x\\)</em>')
+	})
 })

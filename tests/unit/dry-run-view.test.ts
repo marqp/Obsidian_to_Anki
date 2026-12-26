@@ -20,6 +20,7 @@ function summaryWith(
 		wouldDelete: 0,
 		wouldConvert: 0,
 		decks: [],
+		issues: [],
 		...counts,
 		changes
 	}

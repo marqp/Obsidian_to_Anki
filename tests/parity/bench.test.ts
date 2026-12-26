@@ -1,22 +1,30 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { buildSides, cleanBuiltSides, createParityHarness } from './parity-harness'
+import { buildSides, cleanBuiltSides, createParityHarness, ensureUpstreamWorktree } from './parity-harness'
 import { runBenchMatrix, writeBenchResults, type BenchRepResult } from './bench-harness'
 import { loadBenchScenarios } from './bench-scenarios'
 import { buildScenarioReport, renderBenchReport } from './bench-report'
 import config from './config.json'
 
 const REPO_ROOT = path.resolve(__dirname, '../..')
-const UPSTREAM_WORKTREE = process.env.PARITY_UPSTREAM_WORKTREE ?? '/tmp/parity-upstream'
 const VERBOSE = process.argv.includes('--verbose')
 const RESULTS_PATH = path.join(REPO_ROOT, 'tests/parity/.bench-results.json')
 
 describe('bench: fork vs upstream engine speed', () => {
 	let built: Awaited<ReturnType<typeof buildSides>> | null = null
+	let upstreamWorktree = ''
+	let cleanupUpstream: (() => Promise<void>) | null = null
 	let results: BenchRepResult[] = []
 
 	beforeAll(async () => {
+		const resolved = await ensureUpstreamWorktree(
+			REPO_ROOT,
+			config.upstreamSha,
+			process.env.PARITY_UPSTREAM_WORKTREE
+		)
+		upstreamWorktree = resolved.dir
+		cleanupUpstream = resolved.cleanup
 		const { execFile } = await import('node:child_process')
 		const run = (args: string[]): Promise<void> =>
 			new Promise((resolve, reject) => {
@@ -29,8 +37,8 @@ describe('bench: fork vs upstream engine speed', () => {
 				})
 			})
 		await run(['tests/parity/build-helpers.mjs', 'fork', REPO_ROOT, 'tests/parity/.helpers.mjs'])
-		await run(['tests/parity/build-helpers.mjs', 'upstream', UPSTREAM_WORKTREE, 'tests/parity/.helpers.mjs'])
-		built = await buildSides(REPO_ROOT, UPSTREAM_WORKTREE)
+		await run(['tests/parity/build-helpers.mjs', 'upstream', upstreamWorktree, 'tests/parity/.helpers.mjs'])
+		built = await buildSides(REPO_ROOT, upstreamWorktree)
 	}, 180000)
 
 	afterAll(async () => {
@@ -38,6 +46,9 @@ describe('bench: fork vs upstream engine speed', () => {
 			await cleanBuiltSides(built)
 		}
 		await fs.promises.rm(path.join(REPO_ROOT, 'tests/parity/.helpers.mjs'), { force: true })
+		if (cleanupUpstream) {
+			await cleanupUpstream()
+		}
 	})
 
 	it('measures every scenario on both sides with a functional sanity gate', async () => {
@@ -47,7 +58,7 @@ describe('bench: fork vs upstream engine speed', () => {
 		const scenarios = await loadBenchScenarios(REPO_ROOT)
 		results = await runBenchMatrix({
 			built,
-			sourceRoots: { fork: REPO_ROOT, upstream: UPSTREAM_WORKTREE },
+			sourceRoots: { fork: REPO_ROOT, upstream: upstreamWorktree },
 			scenarios,
 			idSeed: config.idSeed,
 			verbose: VERBOSE
@@ -101,7 +112,7 @@ describe('bench: fork vs upstream engine speed', () => {
 					files: ['large-file.md'],
 					existingIds: []
 				}),
-				harness.runSide(built, 'upstream', REPO_ROOT, UPSTREAM_WORKTREE, {
+				harness.runSide(built, 'upstream', REPO_ROOT, upstreamWorktree, {
 					name: 'large-file',
 					files: ['large-file.md'],
 					existingIds: []

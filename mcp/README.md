@@ -92,11 +92,11 @@ Every request needs `Authorization: Bearer <token>` and a loopback `Host` header
 |---|---|---|
 | `GET /status` | — | `{apiVersion, anki: {status, message, version}, scan: {inProgress, lastReport?}}` |
 | `POST /scan` | — | `ScanReport` |
-| `POST /scan-file` | `{"path": "Notes/a.md"}` | `404` if not a file in the vault |
+| `POST /scan-file` | `{"path": "Notes/a.md"}` | `404` if not a Markdown (`.md`) file in the vault |
 | `POST /scan-files` | `{"paths": ["Notes/a.md", …]}` | 1 to 500 paths; `404` naming those that are not Markdown files in the vault |
 | `POST /scan-folder` | `{"path": "Notes"}` | Markdown files of the folder and its subfolders; `404` if not a folder |
-| `POST /dry-run` | `{"path"?: "…", "everyFile"?: true, "includeDiff"?: true}` | read-only `ScanReport` with `details`; `includeDiff` adds `diff` to each update |
-| `POST /validate` | `{"path"?: "…", "content"?: "…"}` | `ValidationReport`; `content` up to 1 MB |
+| `POST /dry-run` | `{"path"?: "…", "everyFile"?: true, "includeDiff"?: true}` | read-only `ScanReport` with `details`; `404` if `path` is not a `.md` file; `includeDiff` adds `diff` to each update |
+| `POST /validate` | `{"path"?: "…", "content"?: "…"}` | `ValidationReport`; `404` if `path` is not a `.md` file; `content` up to 1 MB |
 | `GET /metadata` | — | `{decks, noteTypes, tags, rules}` |
 | `POST /notes/search` | `{"query": "…", "limit"?, "offset"?, "raw"?}` | `{total, offset, limit, notes}`; at most 100 per page |
 | `POST /notes/get` | `{"ids": […], "raw"?}` | `{notes, missing}`; at most 100 IDs |
@@ -104,16 +104,16 @@ Every request needs `Authorization: Bearer <token>` and a loopback `Host` header
 | `POST /study/difficult` | `{"deck"?, "minLapses"?, "limit"?, "includeSuspended"?, "raw"?}` | `{total, cards}` |
 | `POST /import/preview` | `{"query"?, "subjects"?}` | `{candidates, ready, refused, leftInAnki, files, imageCount, externalImages, cosmeticChanges, structuralErrors}` |
 | `POST /import/apply` | `{"query", "subjects"?}` | `{blocked, filesWritten, notesWritten, imagesCopied, imagesAlreadyInVault, refused}` |
+| `POST /occlusion/pull` | `{"noteIds"?, "apply"?}` | `{differences, notInVault, pulled, blocked, problems}`; `apply: true` requires `noteIds` (1 to 100 IDs) |
 
 `ScanReport`: `outcome` (`completed`, `nothing-to-sync`, `cancelled`, `aborted`, `busy`,
-`awaiting-confirmation`), `filesChanged`, `filesTotal`, `added`, `updated`, `deleted`,
-`converted`, `resentMedia[]`, `issues[]`. `busy` → HTTP 409, Anki unavailable → 503.
-`resentMedia` names the changed media files sent to Anki, or that a dry-run would send;
+`awaiting-confirmation`), `dryRun`, optional `message`, `filesChanged`, `filesTotal`, `added`, `updated`, `deleted`,
+`converted`, `resentMedia[]`, `issues[]`, and `details` (on dry-run: `decks[]`, `changes[]`). `busy` → HTTP 409,
+Anki unavailable → 503. `resentMedia` names the changed media files sent to Anki, or that a dry-run would send;
 they can arrive with `filesChanged: 0`, because
 [an image can change with no note changing](../docs/parity.md#when-an-image-changes). After a sync the counts
-say what really happened: `updated` only counts notes whose content or tags differed from
-Anki. For a dry-run they say what would happen, and `updated` also counts a note that would
-only change deck (`deckChanged` in `details.changes`). Each entry in `issues` has `file`, `kind` and `error`,
+say what really happened: `updated` counts notes whose fields, tags (order-insensitive) or card decks differed from
+Anki — matching dry-run's `updated` (`deckChanged` in `details.changes`). Each entry in `issues` has `file`, `kind` and `error`,
 plus `line`, `snippet` and `noteId` when it belongs to one note. See
 [the list of kinds](../docs/troubleshooting.md).
 

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { AnkiConnectError } from '../../src/anki'
 import {
 	LAUNCH_GRACE_MS,
 	PROBE_TIMEOUT_MS,
@@ -35,9 +36,55 @@ describe('probeAnkiStatus classification', () => {
 		expect(probe.version).toBe(6)
 	})
 
-	it('reports needs-key when the daemon requires an API key', async () => {
-		const probe = await probeAnkiStatus(async () => ({ permission: 'granted', requireApiKey: true, version: 6 }))
+	it('reports needs-key when the daemon requires an API key and none is configured', async () => {
+		const probe = await probeAnkiStatus(
+			async () => ({ permission: 'granted', requireApiKey: true, version: 6 }),
+			PROBE_TIMEOUT_MS,
+			false
+		)
 		expect(probe.status).toBe('needs-key')
+	})
+
+	it('reports ready when requireApikey is true and the configured key authenticates', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({ permission: 'granted', requireApikey: true, version: 6 })
+			.mockResolvedValueOnce(6)
+		const probe = await probeAnkiStatus(invoke as never, PROBE_TIMEOUT_MS, true)
+		expect(probe.status).toBe('ready')
+		expect(probe.version).toBe(6)
+		expect(invoke).toHaveBeenNthCalledWith(1, 'requestPermission')
+		expect(invoke).toHaveBeenNthCalledWith(2, 'version')
+	})
+
+	it('reports needs-key when the configured API key is rejected by version check', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({ permission: 'granted', requireApikey: true, version: 6 })
+			.mockRejectedValueOnce(new AnkiConnectError('version', 'valid api key must be provided'))
+		const probe = await probeAnkiStatus(invoke as never, PROBE_TIMEOUT_MS, true)
+		expect(probe.status).toBe('needs-key')
+		expect(probe.message).toMatch(/rejected/i)
+	})
+
+	it('reports busy-port on transport-wrapped HTML/JSON errors and non-Anki JSON objects', async () => {
+		const htmlWrapped = await probeAnkiStatus(async () => {
+			throw new Error('Failed to connect to Anki: Unexpected token <, "<!DOCTYPE "... is not valid JSON')
+		})
+		expect(htmlWrapped.status).toBe('busy-port')
+
+		const malformed = await probeAnkiStatus(async () => {
+			throw new AnkiConnectError('requestPermission', 'malformed response from AnkiConnect')
+		})
+		expect(malformed.status).toBe('busy-port')
+
+		const emptyObj = await probeAnkiStatus(async () => ({}) as never)
+		expect(emptyObj.status).toBe('busy-port')
+
+		const timeoutWrapped = await probeAnkiStatus(async () => {
+			throw new Error('Failed to connect to Anki: AnkiConnect request timed out after 30000ms: requestPermission')
+		})
+		expect(timeoutWrapped.status).toBe('starting-or-busy')
 	})
 
 	it('reports denied-origin when permission is denied', async () => {
@@ -152,7 +199,7 @@ describe('launchAnki fail-fast behavior', () => {
 		expect(probe).toHaveBeenCalledTimes(1)
 	})
 
-	it('reports pending when the single re-probe still finds Anki down', async () => {
+	it('reports pending when the single re-probe finds Anki down or still needs-key', async () => {
 		const spawner = { spawn: vi.fn(() => ({ unref: () => {} })) }
 		const outcome = await launchAnki(true, {
 			environment: testEnvironment(),
@@ -161,6 +208,35 @@ describe('launchAnki fail-fast behavior', () => {
 			probe: async () => ({ status: 'closed' as const, message: 'down' })
 		})
 		expect(outcome).toBe('launched-pending')
+
+		const needsKeyOutcome = await launchAnki(true, {
+			environment: testEnvironment(),
+			spawner,
+			waitMs: async () => {},
+			probe: async () => ({ status: 'needs-key' as const, message: 'key required' })
+		})
+		expect(needsKeyOutcome).toBe('launched-pending')
+	})
+
+	it('attaches an error listener to the spawned process before unref', async () => {
+		const listeners: Record<string, (err: unknown) => void> = {}
+		const child = {
+			on: vi.fn((event: string, cb: (err: unknown) => void) => {
+				listeners[event] = cb
+			}),
+			unref: vi.fn()
+		}
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+		const outcome = await launchAnki(true, {
+			environment: testEnvironment(),
+			spawner: { spawn: vi.fn(() => child) },
+			waitMs: async () => {},
+			probe: async () => ({ status: 'closed' as const, message: 'down' })
+		})
+		expect(outcome).toBe('launched-pending')
+		expect(child.on).toHaveBeenCalledWith('error', expect.any(Function))
+		listeners['error']?.(new Error('ENOENT'))
+		expect(warn).toHaveBeenCalled()
 	})
 })
 

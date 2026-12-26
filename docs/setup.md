@@ -3,13 +3,13 @@
 > Based on the [upstream wiki](https://github.com/ObsidianToAnki/Obsidian_to_Anki/wiki)
 > (© Pseudonium), updated for this fork. Card syntax is unchanged.
 
-## All users
+## 1. Install Anki + AnkiConnect
 
 1. Open [Anki](https://apps.ankiweb.net/) in the profile you want cards added to.
    The plugin always writes to the current profile — switch profiles in Anki to change target.
 2. Install [AnkiConnect](https://git.foosoft.net/alex/anki-connect) (Anki addon code `2055492159`).
 
-## Plugin users
+## 2. Install the Obsidian plugin
 
 3. Install [Obsidian](https://obsidian.md/).
 4. Install via [BRAT](https://github.com/TfTHacker/obsidian42-brat): add

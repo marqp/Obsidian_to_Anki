@@ -44,7 +44,7 @@ describe('Note logic: cloneTemplate', () => {
 			deckName: 'Deck1',
 			modelName: 'Basic',
 			fields: { Front: 'F', Back: 'B' },
-			options: { allowDuplicate: false },
+			options: { allowDuplicate: false, duplicateScope: 'deck' },
 			tags: ['t1']
 		}
 		const clone = cloneTemplate(original)
@@ -374,6 +374,28 @@ describe('Note logic: buildAnkiNote', () => {
 		expect(result.note.fields.Front).not.toContain('#leadtag')
 	})
 
+	it('ignores headings, pure numbers, and code-block hex colors while finding multiline #tags (ADR 0004)', () => {
+		const data = createDummyFileData({ add_obs_tags: true })
+		const formatter = new FormatConverter({} as any, 'vault')
+
+		const result = buildAnkiNote({
+			template: data.template,
+			modelName: 'Basic',
+			fields: {
+				Front: '## Heading ### Issue #1 <code>color: #fff;</code>',
+				Back: '<p>Line1<br />\n#biology</p><p>#cardio</p>'
+			},
+			tags: [],
+			identifier: null,
+			deck: 'Default',
+			data,
+			formatter
+		})
+
+		expect(result.note.tags).toEqual(['Obsidian_to_Anki', 'biology', 'cardio'])
+		expect(result.note.fields.Front).toBe('## Heading ### Issue #1 <code>color: #fff;</code>')
+	})
+
 	it('keeps two-digit cloze markers as valid clozes', () => {
 		const data = createDummyFileData()
 		const formatter = new FormatConverter({} as any, 'vault')
@@ -444,7 +466,13 @@ describe('Note classes: Note, InlineNote, RegexNote', () => {
 	})
 
 	it('RegexNote parses capture groups and maps them to fields', () => {
-		const match = ['whole match', 'First Field Content', 'Second Field Content', 'Tags: tagA', '999']
+		const match = [
+			'whole match',
+			'First Field Content',
+			'Second Field Content',
+			'Tags: tagA',
+			'999'
+		] as RegExpMatchArray
 		const regexNote = new RegexNote(match, 'Basic', fieldsDict, true, true, true, false, formatter)
 
 		expect(regexNote.identifier).toBe(999)
@@ -555,7 +583,7 @@ describe('Note classes: Note, InlineNote, RegexNote', () => {
 	})
 
 	it('RegexNote maps empty captures to empty strings', () => {
-		const match = ['whole', '', 'Second', 'Tags: t', '111']
+		const match = ['whole', '', 'Second', 'Tags: t', '111'] as RegExpMatchArray
 		const regexNote = new RegexNote(match, 'Basic', fieldsDict, true, true, false, false, formatter)
 
 		expect(regexNote.identifier).toBe(111)
@@ -567,7 +595,7 @@ describe('Note classes: Note, InlineNote, RegexNote', () => {
 	})
 
 	it('RegexNote without tags/ID flags reports nulls and ignores extra captures', () => {
-		const match = ['whole', 'F1', 'B1']
+		const match = ['whole', 'F1', 'B1'] as RegExpMatchArray
 		const regexNote = new RegexNote(match, 'Basic', fieldsDict, false, false, false, false, formatter)
 
 		expect(regexNote.identifier).toBeNull()
@@ -580,7 +608,7 @@ describe('Note classes: Note, InlineNote, RegexNote', () => {
 	})
 
 	it('RegexNote keeps exact field keys with fewer captures than fields', () => {
-		const match = ['whole', 'Only']
+		const match = ['whole', 'Only'] as RegExpMatchArray
 		const regexNote = new RegexNote(match, 'Basic', fieldsDict, false, false, false, false, formatter)
 		const parsed = regexNote.parse('MyDeck', '', {}, data, '')
 
@@ -589,7 +617,7 @@ describe('Note classes: Note, InlineNote, RegexNote', () => {
 	})
 
 	it('RegexNote surfaces a non-numeric trailing element as NaN, never throws', () => {
-		const match = ['whole', 'F', 'B', 'Tags: t', 'not-a-number']
+		const match = ['whole', 'F', 'B', 'Tags: t', 'not-a-number'] as RegExpMatchArray
 		const regexNote = new RegexNote(match, 'Basic', fieldsDict, true, true, false, false, formatter)
 
 		expect(Number.isNaN(regexNote.identifier)).toBe(true)
@@ -626,9 +654,9 @@ describe('context separator literal', () => {
 			comment: true,
 			add_context: true,
 			add_obs_tags: false
-		} as never
+		}
 		const note = new Note('Basic\nFront: Q\nBack: A', data.fields_dict, false, false, formatter)
-		const parsed = note.parse('Default', '', {}, data, 'Some context')
+		const parsed = note.parse('Default', '', {}, data as never, 'Some context')
 
 		expect(parsed.note.fields['Back']).toContain('A<br>Some context')
 	})
@@ -660,7 +688,7 @@ describe('context separator literal', () => {
 			comment: true,
 			add_context: false,
 			add_obs_tags: false
-		} as never
+		}
 		const note = new Note('Basic\nFront: Q\nBack: A', data.fields_dict, false, false, formatter)
 		// No url argument: the 4-arg call must not inject any file link.
 		const parsed = (
@@ -669,7 +697,7 @@ describe('context separator literal', () => {
 					deck: string,
 					url: string,
 					frozen: object,
-					data: never
+					data: unknown
 				) => { note: { fields: Record<string, string> } }
 			}
 		).parse('Default', '', {}, data)

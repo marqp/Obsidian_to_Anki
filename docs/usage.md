@@ -8,7 +8,7 @@
 | Command | ID | What it does |
 |---|---|---|
 | Scan Vault | `obsidian-to-anki-plugin:anki-scan-vault` | Scan vault (or scan dirs), add/update/delete, stamp IDs |
-| Scan Current File | `obsidian-to-anki-plugin:anki-scan-file` | Same, active file only |
+| Scan Current File | `obsidian-to-anki-plugin:anki-scan-file` | Same, active Markdown (`.md`) file only |
 | Dry Run | `obsidian-to-anki-plugin:anki-dry-run` | Preview adds/updates/deletes/conversions, no writes |
 | Preview Sync | `obsidian-to-anki-plugin:anki-preview-sync` | Same preview in an interactive modal; Sync writes, Cancel discards |
 | View Note in Anki Browser | `obsidian-to-anki-plugin:anki-view-in-browser` | Open card under cursor in Anki browser (`guiBrowse nid:…`) |
@@ -32,9 +32,10 @@ Re-running over the same files adds no duplicates: blocks with IDs become update
 ## Dry-run
 
 `Dry Run` prints `dry-run complete: ... would_add=N would_update=N would_delete=N would_convert=N`
-plus one JSON line per file. Needs Anki running (live `notesInfo`/`cardsInfo`
-for the exact diff) — it is not offline. `would_update` counts notes whose
-fields, tags (order-insensitive), or card decks differ.
+plus one JSON line containing per-file changes and per-deck counters. Needs Anki
+running (live `notesInfo`/`cardsInfo` for the exact diff) — it is not offline.
+`would_update` counts notes whose fields, tags (order-insensitive), or card decks
+differ (matching real scans).
 
 A dry-run skips files that did not change since the last scan, so an empty result
 says nothing about them. To compare the whole vault with Anki, for example after
@@ -62,10 +63,10 @@ delete get a distinct destructive title (`Delete every Anki card?`) and CTA.
 `Dry Run` always stays non-interactive (Notice + console) so headless CLI flows
 never hang on UI; the scheduler never opens a modal either.
 
-Programmatic scans accept an optional control object (not exposed in the UI
-yet): `onProgress({ done, total, phase })` fires at each yield boundary
-(`discover` then `scan`), and `isCancelled()` returning true aborts the scan
-at the next boundary with `Scan cancelled.` — nothing is committed.
+Interactive scans also show a live progress notice (`discover` then `scan`) with a
+**Cancel** button; cancelling stops at the next yield boundary (`Scan cancelled.`)
+and commits nothing. Programmatic callers can pass `onProgress` / `isCancelled`
+via `ScanControl`.
 
 ## Headless (Obsidian CLI)
 

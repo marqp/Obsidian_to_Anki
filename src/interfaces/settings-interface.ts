@@ -57,10 +57,17 @@ export interface StoredPluginData {
 	fields_dict: Record<string, string[]>
 }
 
+export interface CompiledCustomRegexp {
+	error?: string
+	variants: Array<{ searchId: boolean; searchTags: boolean; regexp: RegExp }>
+}
+
 export interface FileData {
 	//All the data that a file would need.
 	fields_dict: FIELDS_DICT
 	custom_regexps: Record<string, string>
+	/** Optional precompiled custom regexps (populated once per scan by settingToData). */
+	compiled_custom_regexps?: ReadonlyMap<string, CompiledCustomRegexp>
 	file_link_fields: Record<string, string>
 	context_fields: Record<string, string>
 	template: AnkiConnectNote

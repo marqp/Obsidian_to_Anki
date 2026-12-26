@@ -38,6 +38,7 @@ function report(overrides: Partial<ScanReport> = {}): ScanReport {
 		updated: 0,
 		deleted: 0,
 		converted: 0,
+		resentMedia: [],
 		issues: [],
 		...overrides
 	}
@@ -481,6 +482,18 @@ describe('LocalApiServer routes', () => {
 		expect((await call(s.port, 'POST', '/scan', { body: JSON.stringify({ x: 'a'.repeat(20_000) }) })).status).toBe(
 			413
 		)
+	})
+
+	it('rejects protocol-relative URLs and overly long import subjects with 400', async () => {
+		const s = await start()
+		expect((await call(s.port, 'GET', '//evil.example/status')).status).toBe(400)
+		expect(
+			(
+				await call(s.port, 'POST', '/import/preview', {
+					body: JSON.stringify({ subjects: { '1': 'x'.repeat(201) } })
+				})
+			).status
+		).toBe(400)
 	})
 
 	it('turns a handler failure into a 500 with the message', async () => {

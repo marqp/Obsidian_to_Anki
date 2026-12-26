@@ -1,8 +1,53 @@
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
+import { execFile } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import type { ParityFixture, ParityOutput } from './parity-types'
+
+function runGit(repoRoot: string, args: string[]): Promise<void> {
+	return new Promise((resolve, reject) => {
+		execFile('git', args, { cwd: repoRoot }, (error, stdout, stderr) => {
+			if (error) {
+				reject(new Error(`git ${args.join(' ')}\n${stdout}\n${stderr}`.slice(0, 2000)))
+			} else {
+				resolve()
+			}
+		})
+	})
+}
+
+/**
+ * Resolve the upstream worktree for parity/bench runs. Uses an existing worktree
+ * when `configuredPath` (or `PARITY_UPSTREAM_WORKTREE`) already contains `src/file.ts`;
+ * otherwise checks out `upstreamSha` into a temporary detached worktree and returns a
+ * `cleanup()` hook so local runs work out of the box.
+ */
+export async function ensureUpstreamWorktree(
+	repoRoot: string,
+	upstreamSha: string,
+	configuredPath?: string
+): Promise<{ dir: string; cleanup: () => Promise<void> }> {
+	const candidate = configuredPath ?? '/tmp/parity-upstream'
+	if (fs.existsSync(path.join(candidate, 'src', 'file.ts'))) {
+		return {
+			dir: candidate,
+			cleanup: async () => {
+				await fs.promises.rm(path.join(candidate, 'tests/parity/.helpers.mjs'), { force: true })
+			}
+		}
+	}
+	const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'o2a-parity-upstream-'))
+	await runGit(repoRoot, ['worktree', 'add', '--detach', tempDir, upstreamSha])
+	return {
+		dir: tempDir,
+		cleanup: async () => {
+			await runGit(repoRoot, ['worktree', 'remove', '--force', tempDir]).catch(() => undefined)
+			await fs.promises.rm(tempDir, { recursive: true, force: true })
+		}
+	}
+}
 
 export interface ParitySideOutput extends ParityOutput {
 	side: 'fork' | 'upstream'

@@ -7,19 +7,21 @@ Actively developed community fork of `ObsidianToAnki/Obsidian_to_Anki` (upstream
 since Feb 2024). Same plugin ID (`obsidian-to-anki-plugin`), drop-in replacement
 via BRAT. Fork remote: `marqp/Obsidian_to_Anki`. Card syntax stays upstream-compatible;
 behavior intentionally diverged (orphan deletion, updateNote, dry-run — see README
-[Fork additions]).
+[Fork additions], `GLOSSARY.md` for canonical domain terminology, and `docs/adr/`
+for architectural decision records).
 
 ## Stack
 
 - **pnpm 11.21 only** (`packageManager` pinned). No `package-lock.json`. `pnpm-workspace.yaml`
   holds `allowBuilds` and the Stryker `patchedDependencies` entry (required — without it
   `pnpm install` silently skips the vitest-runner patch and mutation scores don't reproduce).
-- **Node 22**, **TypeScript `strict: true`** (`tsconfig.json` includes only `main.ts` + `src/`).
+- **Node 22**, **TypeScript `strict: true`** (`tsconfig.json` covers `main.ts` + `src/`;
+  `tsconfig.test.json` typechecks `tests/unit/`, `tests/parity/`, and `tests/mocks/`).
 - **Vitest 5** unit/regression tests + **v8 coverage gate** (70% lines/functions over
-  every engine module in `src/` except `settings.ts`, which is Obsidian-UI without a
-  DOM in tests), enforced by `pnpm test`.
-- **ESLint 9 flat** (`no-explicit-any: error`) + **Prettier** (`useTabs: true`).
-- **StrykerJS** mutation testing, nightly + `src/**` PRs (`mutation.yml`), break threshold 60. PRs reuse
+  every engine module in `src/` plus `src/ui/dry-run-modal.ts`, excluding only `settings.ts`,
+  which is Obsidian-UI without a full DOM in tests), enforced by `pnpm test`.
+- **ESLint 10 flat** (`no-explicit-any: error`) + **Prettier** (`useTabs: true`).
+- **StrykerJS** mutation testing, nightly + `src/**` / `tests/unit/**` PRs (`mutation.yml`), break threshold 60. PRs reuse
   earlier results for unchanged code (`incremental`, cached in the workflow); the nightly run uses `--force`.
 - **esbuild** bundles `main.ts` → `main.js` (`esbuild.config.mjs`, CJS, browser platform, `es2022` target).
 - E2E: **Descoped from automated CI** (legacy WebdriverIO + Docker suite restricted to manual `workflow_dispatch`; core quality enforced by Vitest, Parity harness, and Stryker).
@@ -67,7 +69,7 @@ obsidian "vault=My Vault" command id="obsidian-to-anki-plugin:anki-scan-vault"
 
 - Scans and dry-runs classify the endpoint via `probeAnkiStatus()` (`ready`, `needs-key`,
   `denied-origin`, `closed`, `starting-or-busy`, `busy-port`) and log
-  `[Obsidian_to_Anki] anki unavailable: <reason>` before aborting. No long polling anywhere.
+  `[Obsidian_to_Anki] anki status: <reason>` before continuing or aborting. No long polling anywhere.
 - Opt-in "Auto-launch Anki" fires one detached spawn (resolved per-platform in
   `resolveAnkiLaunchTarget`), waits 2s, re-probes once, then aborts with "run the scan again".
   Default off; desktop-only (`isDesktopOnly: true` — no mobile plans).
@@ -85,22 +87,23 @@ pnpm run dev        # esbuild watch
 pnpm run build      # tsc6 --noEmit && esbuild production bundle (gitignored artifact)
 pnpm test           # vitest + coverage gate (default gate)
 pnpm run test:unit  # vitest without coverage (fast loop)
-pnpm run lint       # 0 errors; the 2 no-non-null-assertion warnings in note.ts are known
+pnpm run typecheck:tests # tsc6 -p tsconfig.test.json --noEmit
+pnpm run lint       # 0 errors, 0 warnings
 pnpm run format:check
 pnpm run test:mutation  # needs the pnpm patch applied; ~11 min in CI when nothing can be reused; --force tests everything
-pnpm run test:parity  # fork-vs-upstream parse parity (own vitest config + CI job)
+pnpm run test:parity  # fork-vs-upstream parse parity (auto-manages temp worktree locally)
 pnpm run test:bench   # engine performance benchmarks
 pnpm run lint:knip   # dead exports/files/deps (also a CI step)
 pnpm exec tsc6 --noEmit
 ```
 
-CI (`ci.yml`, pnpm): version sync → tsc6 + tsc7 → lint → knip → format:check → test → build.
+CI (`ci.yml`, pnpm): version sync (`manifest.json` + `package.json` + `versions.json`) → tsc6 + tsc7 + typecheck:tests → lint → knip → format:check → test → build.
 
 ## Architecture boundaries (do not break)
 
 - **Code highlighting is a curated hljs subset** (`src/highlight.ts`: core + 24
   languages + curated auto-detect). Do not re-import `showdown-highlight` or the
-  full `highlight.js` entry in `src/` — that regresses the bundle from ~290 KB
+  full `highlight.js` entry in `src/` — that regresses the bundle from ~370 KB
   to 1.35 MB (193 grammars). `showdown-highlight` exists as a devDependency
   solely so the pinned upstream builds in `tests/parity`; registered-language
   output is parity-pinned, auto-detect divergences are documented in
@@ -141,8 +144,9 @@ CI (`ci.yml`, pnpm): version sync → tsc6 + tsc7 → lint → knip → format:c
   filtering in `scanPattern` + symmetric filtering in `getNoteIdsInFile`, for a
   didactic edge case no fixture covers. Measured span-build cost was
   negligible (~0.12ms/file), so cost was not the blocker — regression surface was. The one
-  exception: `getNoteIdsInFile` ignores IDs inside fenced code blocks, so a doc example like
-  ` ```<!--ID: 999-->``` ` can never shield a phantom note from orphan deletion. Do not
+  exception: `getNoteIdsInFile` ignores IDs inside closed fenced code blocks, so a doc example like
+  ` ```<!--ID: 999-->``` ` can never shield a phantom note from orphan deletion. The ID of a whole
+  `START...END` block still counts there, because the parser syncs that block. Do not
   re-propose primary-scan shielding without re-running the spike matrix (fence-in-card,
   card-in-fence, unclosed fence, inline `::`, E2E fixture audit).
 
@@ -157,8 +161,7 @@ CI (`ci.yml`, pnpm): version sync → tsc6 + tsc7 → lint → knip → format:c
 
 ## Contribution rules
 
-- Zero `any`, zero `eslint-disable`, zero `!` in `src/` (2 pre-existing `!` in `RegexNote` are
-  warn-level and documented — don't add more).
+- Zero `any`, zero `eslint-disable`, zero `!` in `src/`.
 - No `for..in` over arrays. No shared mutable module state except the `activeTransport` singleton.
 - Settings UI must not mutate `settings` on read (no `dict[path] = ""` side effects on open).
 - Coverage must not drop below the gate; surviving Stryker mutants become a new test or a written
@@ -176,7 +179,8 @@ CI (`ci.yml`, pnpm): version sync → tsc6 + tsc7 → lint → knip → format:c
 - AnkiConnect lives at `127.0.0.1:8765`.
 - `getActiveFile()` returns `TFile | null` — `scanVault` accepts null.
 - `tests/mocks/obsidian.ts` also shims `document` for Node — extend it, don't work around it.
-- Release flow (`obsidian-release.yml`): tag → build → attest (`main.js`,
-  `manifest.json` via `actions/attest@v4`; verify with
+- Release flow (`obsidian-release.yml`): tag → full verify & build → attest (`main.js`,
+  `manifest.json`, `styles.css`, and release `.zip` via `actions/attest@v4`; verify with
   `gh attestation verify main.js --repo marqp/Obsidian_to_Anki`) → draft GitHub release with
-  `main.js`, `manifest.json`, `styles.css`. Keep `package.json` and `manifest.json` versions in sync.
+  `main.js`, `manifest.json`, `styles.css`, and `.zip`. Keep `package.json`, `manifest.json`,
+  and `versions.json` in sync.

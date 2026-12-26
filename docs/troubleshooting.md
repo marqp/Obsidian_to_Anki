@@ -9,7 +9,7 @@
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `anki unavailable: closed` | Anki not running | Open Anki, or enable `Auto-launch Anki` and re-run |
+| `anki status: closed` | Anki not running | Open Anki, or enable `Auto-launch Anki` and re-run |
 | `needs-key` | AnkiConnect has `apiKey` | Set same value in `Anki API Key` |
 | `denied-origin` | CORS origin missing | Add `app://obsidian.md` to `webCorsOriginList`, restart Anki |
 | `busy-port` / `starting-or-busy` | Port held by another process / Anki busy | Free `:8765` or wait and re-run |
@@ -36,11 +36,15 @@ type differs from Anki. With `everyFile` it also lists media problems.
 | `unknown-note-type` | Note type not in the plugin's table; it was not sent | No, fix the note or refresh the table |
 | `stale-note-id` | The ID no longer exists in Anki; the block was not synced | No, remove the ID line to recreate it |
 | `duplicate-note-id` | Two blocks in one file share an ID and overwrite one note | No, remove one ID line |
-| `note-type-mismatch` | Type differs from Anki and cannot be converted | No, enable `Allow Note Type Changes` |
+| `invalid-custom-regexp` | A custom regexp in settings failed to compile | No, fix the regexp in Settings → Notes |
+| `note-type-mismatch` | Type differs from Anki and cannot be converted (note is left untouched in Anki) | No, enable `Allow Note Type Changes` |
 | `cloze-card-emptied` | A cloze or mask number left the note. Its card stays empty in Anki, keeping its reviews, until `Empty Cards` removes it | No, put the number back to keep the card |
-| `occlusion-masks-replaced` | The Markdown replaces masks that Anki has, listed in the message. If they were adjusted in Anki and you want them back, write them in the block | No |
+| `occlusion-masks-replaced` | The Markdown replaces masks that Anki has, listed in the message. If they were adjusted in Anki and you want them back, run `anki_occlusion_pull` or write them in the block | No |
 | `media-missing` | Embedded file not found in the vault | No |
+| `media-collision` | Two different vault files share the same basename in Anki's flat media folder; nothing was overwritten | No, rename one of the files |
 | `media-differs` | A media file differs from the one of that name in Anki, or Anki does not have it, and [the scan can't tell which side is right](./parity.md#when-an-image-changes). Nothing is sent; [check both](./parity.md#fixing-media-differs). A real scan reports this once per change, with the image as `file`; an `everyFile` dry-run reports it every time, with the citing note as `file` | No |
+| `file-changed` | File was edited, deleted or locked while the sync was in flight; IDs were not written and freshly added notes were rolled back best-effort | Yes |
+| `tag-list` | Reading the tag list from Anki failed during sync | No |
 | `ankiweb-sync` | Local sync worked, the AnkiWeb sync did not | No |
 | `add-note`, `add-notes`, `add-notes-file` | Anki refused the new note | Yes |
 | `update-note`, `delete-note`, `change-deck`, `update-tags`, `convert-note` | Anki refused the change | Yes |
@@ -58,7 +62,7 @@ once, when the file is scanned; it does not repeat until the file changes.
 | `The plugin rejected the token` | Token in the MCP env differs from the settings | Copy `Local API Token` again into `OBSIDIAN_ANKI_TOKEN` |
 | `Local API could not start on port …` (Notice) | Port already in use | Change `Local API Port` |
 | `Another scan is already running` (HTTP 409) | A scan, dry-run, import or mask pull holds the guard | Wait for it, then retry |
-| `File was edited during the sync; note IDs were not written` | You edited the note while the sync ran | Re-scan; if the card was duplicated, delete the duplicate in Anki |
+| `File was edited during the sync; note IDs were not written` | You edited the note while the sync ran | Freshly created notes are rolled back best-effort and the file stays marked changed — re-scan; if rollback failed, delete any duplicate in Anki |
 | `AnkiConnect request timed out after 30000ms: multi` | Anki took too long with the batch | Re-scan. Notes of a large scan go in parts, and parts already sent kept their IDs; look for duplicates only from the files of the part that failed (Anki's Browse → Notes → Find Duplicates) |
 
 ## Cards
