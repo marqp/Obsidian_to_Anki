@@ -182,4 +182,35 @@ describe('embed extensions', () => {
 	it.each([['<img src="FOTO.JPG">'], ['<img src="foto.webp">']])('round-trips %s', (html) => {
 		expect(canonicalHtml(render(md(html)))).toBe(canonicalHtml(html))
 	})
+
+	it('refuses <style> blocks instead of emitting CSS text into cards', () => {
+		expect(htmlToMarkdown('<style>.x{color:red}</style>hello').unsupported).toContain('style')
+	})
+
+	it('survives out-of-range numeric entities without throwing', () => {
+		expect(md('&#99999999; &#x110000; ok')).toBe('&amp;#99999999; &amp;#x110000; ok')
+	})
+
+	it('handles self-closing formatting tags without leaking open state', () => {
+		expect(md('<b/>plain')).toBe('plain')
+	})
+
+	it('round-trips [sound:...] audio embeds to wikilinks', () => {
+		expect(md('Listen [sound:clip.mp3]')).toBe('Listen ![[clip.mp3]]')
+		expect(canonicalHtml(render(md('Listen [sound:clip.mp3]')))).toBe(canonicalHtml('Listen [sound:clip.mp3]'))
+	})
+
+	it('escapes == highlight markers, quotes in sized external <img>, and ) in URLs', () => {
+		expect(md('a == b')).toBe('a &#61;= b')
+		expect(md('<img src="https://x.org/a&quot;b.png" width="30">')).toBe(
+			'<img src="https://x.org/a&quot;b.png" width="30">'
+		)
+		expect(md('<a href="https://en.wikipedia.org/wiki/Foo_(bar)">wiki</a>')).toBe(
+			'[wiki](https://en.wikipedia.org/wiki/Foo_(bar%29)'
+		)
+	})
+
+	it('preserves non-BMP surrogate pairs in protectLineStarts', () => {
+		expect(protectLineStarts('😀 hello', ['😀'])).toBe('&#128512; hello')
+	})
 })

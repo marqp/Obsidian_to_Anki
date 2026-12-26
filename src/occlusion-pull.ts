@@ -55,6 +55,8 @@ export interface PullDependencies {
 	cache(path: string): CachedMetadata
 	/** Rewrites a file atomically; `edit` returning the same text changes nothing. */
 	process(path: string, edit: (current: string) => string): Promise<void>
+	/** Optional file backlink URL (matches what a real scan appends when Add File Link is on). */
+	urlFor?(path: string): string
 	data: FileData
 	syntax: PullSyntax
 }
@@ -64,16 +66,19 @@ function differencesInFile(
 	text: string,
 	notes: ReadonlyMap<number, OcclusionNote>,
 	cache: CachedMetadata,
-	data: FileData
-): OcclusionDifference[] {
-	const file = new AllFile(text, path, '', { ...data, EXISTING_IDS: new Set(notes.keys()) }, cache)
+	data: FileData,
+	url = ''
+): { differences: OcclusionDifference[]; parsedIds: Set<number> } {
+	const file = new AllFile(text, path, url, { ...data, EXISTING_IDS: new Set(notes.keys()) }, cache)
 	file.scanFile()
 	const differences: OcclusionDifference[] = []
+	const parsedIds = new Set<number>()
 	for (const parsed of file.notes_to_edit) {
 		const note = parsed.identifier === null ? undefined : notes.get(parsed.identifier)
 		if (note === undefined || parsed.note.modelName !== NOTE_TYPE) {
 			continue
 		}
+		parsedIds.add(note.noteId)
 		const { onlyInFirst: onlyInAnki, onlyInSecond: onlyInMarkdown } = maskDifferences(
 			note.fields[MASK_FIELD]?.value ?? '',
 			parsed.note.fields[MASK_FIELD] ?? ''
@@ -95,7 +100,11 @@ function differencesInFile(
 			)
 		})
 	}
-	return differences
+	return { differences, parsedIds }
+}
+
+function isMarkerLine(line: string, marker: string): boolean {
+	return line.replace(/\r$/, '').replace(/[ ]+$/, '') === marker
 }
 
 /** The block's lines, or why it cannot be edited safely. */
@@ -109,8 +118,29 @@ function findBlock(
 	if (matches.length !== 1) {
 		return { problem: `its ID is on ${matches.length} lines of the file, not 1` }
 	}
-	const begin = lines.lastIndexOf(syntax.beginNote, matches[0])
-	const end = lines.indexOf(syntax.endNote, matches[0])
+	const idIndex = matches[0]
+	let begin = -1
+	for (let i = idIndex - 1; i >= 0; i--) {
+		if (isMarkerLine(lines[i], syntax.endNote)) {
+			// Crossed a prior block's END before reaching START: this ID is not inside a delimited block.
+			break
+		}
+		if (isMarkerLine(lines[i], syntax.beginNote)) {
+			begin = i
+			break
+		}
+	}
+	let end = -1
+	for (let i = idIndex + 1; i < lines.length; i++) {
+		if (isMarkerLine(lines[i], syntax.beginNote)) {
+			// Crossed a new block's START before reaching END: block is unterminated.
+			break
+		}
+		if (isMarkerLine(lines[i], syntax.endNote)) {
+			end = i
+			break
+		}
+	}
 	if (begin === -1 || end === -1) {
 		return { problem: 'its block has no begin or end marker' }
 	}
@@ -134,7 +164,8 @@ export function replaceMasks(
 	if (converted.markdown === '' || canonicalMasks(converted.markdown).join() !== canonicalMasks(ankiField).join()) {
 		return { problem: 'its masks would not survive being written as Markdown' }
 	}
-	const lines = text.split('\n')
+	const eol = text.includes('\r\n') ? '\r\n' : '\n'
+	const lines = text.split(/\r?\n/)
 	const block = findBlock(lines, noteId, syntax)
 	if ('problem' in block) {
 		return block
@@ -157,7 +188,7 @@ export function replaceMasks(
 		stop++
 	}
 	const replacement = `${label} ${protectLineStarts(converted.markdown, syntax.reservedWords)}`.split('\n')
-	return { text: [...lines.slice(0, start), ...replacement, ...lines.slice(stop)].join('\n') }
+	return { text: [...lines.slice(0, start), ...replacement, ...lines.slice(stop)].join(eol) }
 }
 
 /**
@@ -192,40 +223,63 @@ export async function pullOcclusions(
 		if (text === null) {
 			continue
 		}
-		inFile.forEach((_note, noteId) => found.add(noteId))
-		result.differences.push(...differencesInFile(path, text, inFile, dependencies.cache(path), dependencies.data))
+		const { differences, parsedIds } = differencesInFile(
+			path,
+			text,
+			inFile,
+			dependencies.cache(path),
+			dependencies.data,
+			dependencies.urlFor?.(path) ?? ''
+		)
+		parsedIds.forEach((noteId) => found.add(noteId))
+		result.differences.push(...differences)
 	}
 	if (request.noteIds !== undefined) {
 		result.notInVault = request.noteIds.filter((noteId) => !found.has(noteId))
 	}
 	if (request.apply) {
+		// Group edits per file so pulling N notes in one file performs one atomic vault.process().
+		const diffsByFile = new Map<string, OcclusionDifference[]>()
 		for (const difference of result.differences) {
-			await pullOne(difference, byFile, dependencies, result)
+			let list = diffsByFile.get(difference.file)
+			if (!list) {
+				list = []
+				diffsByFile.set(difference.file, list)
+			}
+			list.push(difference)
+		}
+		for (const [file, fileDiffs] of diffsByFile) {
+			await pullFile(file, fileDiffs, byFile, dependencies, result)
 		}
 	}
 	return result
 }
 
-async function pullOne(
-	difference: OcclusionDifference,
+async function pullFile(
+	file: string,
+	differences: OcclusionDifference[],
 	byFile: ReadonlyMap<string, ReadonlyMap<number, OcclusionNote>>,
 	dependencies: PullDependencies,
 	result: OcclusionPullResult
 ): Promise<void> {
-	const { noteId, file } = difference
-	const ankiField = byFile.get(file)?.get(noteId)?.fields[MASK_FIELD]?.value ?? ''
-	let problem: string | undefined
+	const pulledHere: number[] = []
+	const problemsHere: Array<{ noteId: number; reason: string }> = []
 	await dependencies.process(file, (current) => {
-		const replaced = replaceMasks(current, noteId, ankiField, dependencies.syntax)
-		if ('problem' in replaced) {
-			problem = replaced.problem
-			return current
+		let next = current
+		pulledHere.length = 0
+		problemsHere.length = 0
+		for (const { noteId } of differences) {
+			const ankiField = byFile.get(file)?.get(noteId)?.fields[MASK_FIELD]?.value ?? ''
+			const replaced = replaceMasks(next, noteId, ankiField, dependencies.syntax)
+			if ('problem' in replaced) {
+				problemsHere.push({ noteId, reason: replaced.problem })
+			} else {
+				next = replaced.text
+				pulledHere.push(noteId)
+			}
 		}
-		return replaced.text
+		return next
 	})
-	if (problem === undefined) {
-		result.pulled.push(noteId)
-	} else {
-		result.problems.push({ noteId, reason: problem })
-	}
+	result.pulled.push(...pulledHere)
+	result.problems.push(...problemsHere)
 }

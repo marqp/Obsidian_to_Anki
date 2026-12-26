@@ -35,6 +35,9 @@ export interface ImportOptions {
 	folder: string
 	defaultDeck: string
 	beginNote: string
+	endNote?: string
+	targetDeckLine?: string
+	idComments?: boolean
 	/** Line starts the block parser reads as structure. */
 	reservedWords: string[]
 	dataFor(deck: string): FileData
@@ -126,22 +129,28 @@ function markdownTags(note: ImportableNote): string[] {
 	return note.tags.filter((tag) => !ANKI_STATUS_TAGS.includes(tag.toLowerCase()))
 }
 
-function noteBlock(note: ImportableNote, reservedWords: string[]): { text: string; unsupported: string[] } {
+function noteBlock(
+	note: ImportableNote,
+	options: Pick<ImportOptions, 'beginNote' | 'endNote' | 'idComments' | 'reservedWords'>
+): { text: string; unsupported: string[] } {
 	const lines = [note.modelName]
 	const unsupported: string[] = []
 	for (const [name, html] of fieldsInOrder(note)) {
 		const converted = htmlToMarkdown(html)
 		unsupported.push(...converted.unsupported)
 		if (converted.markdown !== '') {
-			lines.push(`${name}: ${protectLineStarts(converted.markdown, reservedWords)}`)
+			lines.push(`${name}: ${protectLineStarts(converted.markdown, options.reservedWords)}`)
 		}
 	}
 	const tags = markdownTags(note)
 	if (tags.length > 0) {
 		lines.push(`Tags: ${tags.join(' ')}`)
 	}
-	lines.push(`<!--ID: ${note.noteId}-->`)
-	return { text: `START\n${lines.join('\n')}\nEND\n`, unsupported: [...new Set(unsupported)] }
+	const idLine = options.idComments === false ? `ID: ${note.noteId}` : `<!--ID: ${note.noteId}-->`
+	lines.push(idLine)
+	const begin = options.beginNote || 'START'
+	const end = options.endNote || 'END'
+	return { text: `${begin}\n${lines.join('\n')}\n${end}\n`, unsupported: [...new Set(unsupported)] }
 }
 
 /** What Obsidian's cache will hold for these embeds once the file exists. */
@@ -154,8 +163,8 @@ function embedsCache(text: string): CachedMetadata {
 	return { embeds } as unknown as CachedMetadata
 }
 
-function fileText(deck: string, blocks: string[]): string {
-	return `TARGET DECK: ${deck}\n\n${blocks.join('\n')}`
+function fileText(deck: string, blocks: string[], targetDeckLine = 'TARGET DECK'): string {
+	return `${targetDeckLine}: ${deck}\n\n${blocks.join('\n')}`
 }
 
 /** Runs the file through the real scanner and says what differs for each note. */
@@ -245,11 +254,14 @@ function chunkBySession(notes: ImportableNote[]): ImportableNote[][] {
 	return chunks
 }
 
-function safeName(name: string): string {
-	return name
+function safeName(name: string, fallback = UNTAGGED): string {
+	const cleaned = name
 		.replace(/[/\\:*?"<>|#^[\]]/g, ' ')
 		.replace(/\s+/g, ' ')
 		.trim()
+		.replace(/^\.+|\.+$/g, '')
+		.trim()
+	return cleaned === '' ? fallback : cleaned
 }
 
 function groupIntoFiles(
@@ -262,14 +274,19 @@ function groupIntoFiles(
 	for (const note of notes) {
 		// Folders ignore case on macOS and Windows, so `Bio` and `bio` must share one file.
 		const key = JSON.stringify([deckOf(note), main.get(note.noteId)?.toLowerCase()])
-		groups.set(key, [...(groups.get(key) ?? []), note])
+		let list = groups.get(key)
+		if (!list) {
+			list = []
+			groups.set(key, list)
+		}
+		list.push(note)
 	}
 	const files: Array<{ path: string; deck: string; notes: ImportableNote[] }> = []
 	const used = new Set<string>()
 	for (const [key, group] of groups) {
 		const [deck, lowercased] = JSON.parse(key) as [string, string]
 		const subject = lowercased.charAt(0).toUpperCase() + lowercased.slice(1)
-		const folder = deck === options.defaultDeck ? options.folder : `${options.folder}/${safeName(deck)}`
+		const folder = deck === options.defaultDeck ? options.folder : `${options.folder}/${safeName(deck, 'Deck')}`
 		const chunks = chunkBySession(group)
 		for (const chunk of chunks) {
 			const date = new Date(chunk[0].noteId).toISOString().slice(0, 10)
@@ -285,6 +302,40 @@ function groupIntoFiles(
 	return files
 }
 
+function decodeHtmlAttr(value: string): string {
+	return value.replace(/&(?:amp|lt|gt|quot|apos|#39|#039);/gi, (entity) => {
+		switch (entity.toLowerCase()) {
+			case '&amp;':
+				return '&'
+			case '&lt;':
+				return '<'
+			case '&gt;':
+				return '>'
+			case '&quot;':
+				return '"'
+			default:
+				return "'"
+		}
+	})
+}
+
+/** Extract all local image srcs (double/single/unquoted, entity-decoded) and [sound:...] filenames. */
+function mediaSourcesIn(html: string): string[] {
+	const sources: string[] = []
+	for (const match of html.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+		const raw = match[1] ?? match[2] ?? match[3]
+		if (raw) {
+			sources.push(decodeHtmlAttr(raw))
+		}
+	}
+	for (const match of html.matchAll(/\[sound:([^\]\r\n]+)\]/g)) {
+		if (match[1]) {
+			sources.push(match[1])
+		}
+	}
+	return sources
+}
+
 /** Everything but the notes' retrieval: pure, so its decisions can be tested. */
 export function buildImportPlan(
 	notes: ImportableNote[],
@@ -295,9 +346,10 @@ export function buildImportPlan(
 	const convertible: ImportableNote[] = []
 	const decks = new Map<number, string>()
 	const blocks = new Map<number, string>()
+	const targetDeckLine = options.targetDeckLine || 'TARGET DECK'
 	for (const note of notes) {
 		const noteDecks = new Set(note.cards.map((card) => deckByCard.get(card)))
-		const block = noteBlock(note, options.reservedWords)
+		const block = noteBlock(note, options)
 		const [deck] = noteDecks
 		if (noteDecks.size !== 1 || deck === undefined) {
 			refused.set(note.noteId, ['cards in more than one deck'])
@@ -322,7 +374,8 @@ export function buildImportPlan(
 			noteIds: group.notes.map((note) => note.noteId),
 			text: fileText(
 				group.deck,
-				group.notes.map((note) => blocks.get(note.noteId) ?? '')
+				group.notes.map((note) => blocks.get(note.noteId) ?? ''),
+				targetDeckLine
 			)
 		}
 		const problems = roundTripProblems(draft, group.notes, data)
@@ -337,7 +390,8 @@ export function buildImportPlan(
 				noteIds: kept.map((note) => note.noteId),
 				text: fileText(
 					group.deck,
-					kept.map((note) => blocks.get(note.noteId) ?? '')
+					kept.map((note) => blocks.get(note.noteId) ?? ''),
+					targetDeckLine
 				)
 			})
 		}
@@ -346,9 +400,7 @@ export function buildImportPlan(
 		files.map((file) => ({ path: file.path, text: file.text, data: options.dataFor(file.deck) })),
 		{ beginNote: options.beginNote, existingIds: new Set(ready.map((note) => note.noteId)) }
 	)
-	const sources = ready.flatMap((note) =>
-		Array.from(allFields(note).matchAll(/<img\b[^>]*?\bsrc="([^"]+)"/gi), (match) => match[1])
-	)
+	const sources = ready.flatMap((note) => mediaSourcesIn(allFields(note)))
 	const isExternal = (src: string): boolean => /^[a-z][a-z\d+.-]*:/i.test(src)
 	const usesAttribute = (pattern: RegExp): number => ready.filter((note) => pattern.test(allFields(note))).length
 	return {
@@ -364,7 +416,9 @@ export function buildImportPlan(
 		images: [...new Set(sources.filter((src) => !isExternal(src)))],
 		externalImages: new Set(sources.filter(isExternal)).size,
 		cosmeticChanges: {
-			imageWidth: usesAttribute(/<img\b[^>]*\bwidth="?[^\d"]/i),
+			imageWidth: usesAttribute(
+				/<img\b[^>]*\bwidth\s*=\s*(?:"(?!\d+")[^"]*"|'(?!\d+')[^']*'|(?![0-9]+(?:\s|>|\/))[^\s>"']+)/i
+			),
 			imageAlt: usesAttribute(/<img\b[^>]*\balt="[^"]/i),
 			inlineStyle: usesAttribute(/\bstyle=/i)
 		},
@@ -379,8 +433,12 @@ async function loadPlan(
 ): Promise<{ plan: ImportPlan; candidates: number; leftInAnki: Record<string, number> }> {
 	const ids = await AnkiConnect.invoke<number[]>('findNotes', { query })
 	const untracked = ids.filter((id) => !trackedIds.has(id))
-	const notes = await inBatches(untracked, BATCH_SIZE, (batch) =>
+	const rawNotes = await inBatches(untracked, BATCH_SIZE, (batch) =>
 		AnkiConnect.invoke<ImportableNote[]>('notesInfo', { notes: batch })
+	)
+	// Filter `{}` stubs returned by notesInfo for notes deleted mid-query.
+	const notes = rawNotes.filter(
+		(note): note is ImportableNote => typeof note?.noteId === 'number' && Array.isArray(note.cards)
 	)
 	const leftInAnki: Record<string, number> = {}
 	const candidates: ImportableNote[] = []
@@ -444,31 +502,33 @@ export async function applyImport(
 		result.blocked.push(`${plan.structuralErrors} structural problem(s) in the planned files.`)
 		return result
 	}
-	// A note can cite a file in another case, and Anki still shows it where the
-	// disk ignores case, as on macOS. Elsewhere the read below reports it missing.
-	const listed = await AnkiConnect.invoke<string[]>('getMediaFilesNames', { pattern: '*' })
-	const available = new Set(listed.map((name) => name.toLowerCase()))
-	const missing = plan.images.filter((name) => !available.has(name.toLowerCase()))
-	if (missing.length > 0) {
-		result.blocked.push(...missing.map((name) => `Image not in Anki's media folder: ${name}`))
-		return result
-	}
-	for (const name of plan.images) {
-		const encoded = await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: name })
-		if (encoded === false) {
-			result.blocked.push(`Image not in Anki's media folder: ${name}`)
-			continue
+	if (plan.images.length > 0) {
+		// A note can cite a file in another case, and Anki still shows it where the
+		// disk ignores case, as on macOS. Elsewhere the read below reports it missing.
+		const listed = await AnkiConnect.invoke<string[]>('getMediaFilesNames', { pattern: '*' })
+		const available = new Set(listed.map((name) => name.toLowerCase()))
+		const missing = plan.images.filter((name) => !available.has(name.toLowerCase()))
+		if (missing.length > 0) {
+			result.blocked.push(...missing.map((name) => `Image not in Anki's media folder: ${name}`))
+			return result
 		}
-		const fromAnki = Buffer.from(encoded, 'base64')
-		const inVault = await vault.readAttachment(name)
-		if (inVault === null) {
-			const copy = fromAnki.buffer.slice(fromAnki.byteOffset, fromAnki.byteOffset + fromAnki.byteLength)
-			await vault.createAttachment(name, copy as ArrayBuffer)
-			result.imagesCopied += 1
-		} else if (fromAnki.equals(Buffer.from(inVault))) {
-			result.imagesAlreadyInVault += 1
-		} else {
-			result.blocked.push(`A different file named ${name} is already in the vault.`)
+		for (const name of plan.images) {
+			const encoded = await AnkiConnect.invoke<string | false>('retrieveMediaFile', { filename: name })
+			if (encoded === false) {
+				result.blocked.push(`Image not in Anki's media folder: ${name}`)
+				continue
+			}
+			const fromAnki = Buffer.from(encoded, 'base64')
+			const inVault = await vault.readAttachment(name)
+			if (inVault === null) {
+				const copy = fromAnki.buffer.slice(fromAnki.byteOffset, fromAnki.byteOffset + fromAnki.byteLength)
+				await vault.createAttachment(name, copy as ArrayBuffer)
+				result.imagesCopied += 1
+			} else if (fromAnki.equals(Buffer.from(inVault))) {
+				result.imagesAlreadyInVault += 1
+			} else {
+				result.blocked.push(`A different file named ${name} is already in the vault.`)
+			}
 		}
 	}
 	if (result.blocked.length > 0) {

@@ -141,4 +141,20 @@ describe('maskDifferences', () => {
 		expect(maskDifferences(text, text)).toEqual(none)
 		expect(maskDifferences(text, text.replace('nome', 'outro')).onlyInFirst).toHaveLength(1)
 	})
+
+	it('preserves colons inside text=... values', () => {
+		const a = '{{c1::image-occlusion:text:left=.1:top=.2:text=Step 1: alpha}}'
+		const b = '{{c1::image-occlusion:text:left=.1:top=.2:text=Step 1: beta}}'
+		expect(canonicalMasks(a)).toEqual(['c1:text:left=0.1:text=Step 1: alpha:top=0.2'])
+		expect(maskDifferences(a, b).onlyInFirst).toHaveLength(1)
+	})
+
+	it('rejects empty coordinate strings, card 0, and non-image embeds, while allowing uppercase <IMG>', () => {
+		expect(occlusionProblem([rect('left=:top=.2:width=.3:height=.1'), IMAGE])).toContain('invalid numbers')
+		expect(occlusionProblem([rect('left=.1:top=.2:width=.3:height=.1', 0), IMAGE])).toContain('invalid card number')
+		expect(occlusionProblem([rect('left=.1:top=.2:width=.3:height=.1'), '![[notes.md]]'])).toContain(
+			'an image is required'
+		)
+		expect(occlusionProblem([rect('left=.1:top=.2:width=.3:height=.1'), '<IMG SRC="PIC.PNG">'])).toBeUndefined()
+	})
 })

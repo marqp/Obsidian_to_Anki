@@ -234,4 +234,30 @@ describe('replaceMasks', () => {
 
 		expect(replaceMasks(text, 1, field, syntax)).toEqual({ text: block(1, [field], []) })
 	})
+
+	it('handles CRLF and trailing whitespace around markers', () => {
+		const text = block(1, [mask(1)])
+			.replace(/\n/g, '\r\n')
+			.replace('START\r\n', 'START  \r\n')
+		const result = replaceMasks(text, 1, field, syntax)
+		expect('text' in result && result.text).toContain(field)
+	})
+
+	it('refuses an orphan ID outside a block instead of editing a neighboring block', () => {
+		const text = `${block(2, [mask(1)])}\n<!--ID: 1-->\n`
+		expect(replaceMasks(text, 1, field, syntax)).toEqual({ problem: expect.stringContaining('marker') })
+	})
+
+	it('applies multiple pulled notes in the same file in a single vault.process call', async () => {
+		const content = `${block(1, [mask(1)])}\n${block(2, [mask(1)])}`
+		const { vault, process, dependencies } = setup({ 'a.md': content }, [
+			anki(1, mask(1, '.7')),
+			anki(2, mask(1, '.8'))
+		])
+		const res = await pullOcclusions({ noteIds: [1, 2], apply: true }, dependencies)
+		expect(res.pulled).toEqual([1, 2])
+		expect(process).toHaveBeenCalledTimes(1)
+		expect(vault['a.md']).toContain('.7')
+		expect(vault['a.md']).toContain('.8')
+	})
 })

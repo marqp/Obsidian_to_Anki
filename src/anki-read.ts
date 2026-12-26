@@ -81,6 +81,7 @@ const ENTITIES: Record<string, string> = {
 	'&lt;': '<',
 	'&gt;': '>',
 	'&quot;': '"',
+	'&apos;': "'",
 	'&#039;': "'",
 	'&#39;': "'",
 	'&nbsp;': ' ',
@@ -93,12 +94,24 @@ const ENTITIES: Record<string, string> = {
  */
 export function fieldText(html: string): string {
 	return html
-		.replace(/<img\b[^>]*?\bsrc="([^"]*)"[^>]*>/gi, '[image: $1]')
+		.replace(
+			/<img\b[^>]*?\bsrc=(?:"([^"]*)"|'([^']*)')[^>]*>/gi,
+			(_whole, dbl?: string, sgl?: string) => `[image: ${dbl ?? sgl ?? ''}]`
+		)
 		.replace(/<br\s*\/?>/gi, '\n')
 		.replace(/<li\b[^>]*>/gi, '- ')
 		.replace(/<\/(?:li|p|div|ul|ol|tr|h[1-6])>/gi, '\n')
 		.replace(/<[^>]+>/g, '')
-		.replace(/&(?:lt|gt|quot|#0?39|nbsp|amp);/g, (entity) => ENTITIES[entity])
+		.replace(/&(?:lt|gt|quot|apos|#0?39|nbsp|amp|#\d+|#x[\da-f]+);/gi, (entity) => {
+			const named = ENTITIES[entity.toLowerCase()]
+			if (named !== undefined) {
+				return named
+			}
+			const numeric = entity.slice(2, -1)
+			const isHex = numeric.startsWith('x') || numeric.startsWith('X')
+			const cp = parseInt(isHex ? numeric.slice(1) : numeric, isHex ? 16 : 10)
+			return Number.isNaN(cp) || cp < 0 || cp > 0x10ffff ? entity : String.fromCodePoint(cp)
+		})
 		.replace(/[ \t]+\n/g, '\n')
 		.replace(/\n{2,}/g, '\n')
 		.trim()
@@ -226,14 +239,20 @@ interface RawDeckStats {
 export async function studyOverview(deck: string | undefined, days: number): Promise<StudyOverview> {
 	const scope = deckQuery(deck)
 	const names = deck === undefined ? await AnkiConnect.invoke<string[]>('deckNames') : [deck]
-	const stats = await AnkiConnect.invoke<Record<string, RawDeckStats>>('getDeckStats', { decks: names })
-	const byDay = await AnkiConnect.invoke<Array<[string, number]>>('getNumCardsReviewedByDay')
+	const [stats, byDay, due, suspended, leeches, reviewedToday] = await Promise.all([
+		AnkiConnect.invoke<Record<string, RawDeckStats>>('getDeckStats', { decks: names }),
+		AnkiConnect.invoke<Array<[string, number]>>('getNumCardsReviewedByDay'),
+		countCards(`${scope} is:due`),
+		countCards(`${scope} is:suspended`),
+		countCards(`${scope} tag:leech`),
+		AnkiConnect.invoke<number>('getNumCardsReviewedToday')
+	])
 	return {
 		...(deck === undefined ? {} : { deck }),
-		due: await countCards(`${scope} is:due`),
-		suspended: await countCards(`${scope} is:suspended`),
-		leeches: await countCards(`${scope} tag:leech`),
-		reviewedToday: await AnkiConnect.invoke<number>('getNumCardsReviewedToday'),
+		due,
+		suspended,
+		leeches,
+		reviewedToday,
 		reviewsByDay: byDay.slice(0, days).map(([date, cards]) => ({ date, cards })),
 		decks: Object.values(stats).map((stat) => ({
 			name: stat.name,
@@ -283,15 +302,42 @@ export async function difficultCards(
 		filters.push('-is:suspended')
 	}
 	const ids = await AnkiConnect.invoke<number[]>('findCards', { query: filters.join(' ') })
-	const ranked = (await readCards(ids)).sort((a, b) => b.lapses - a.lapses).slice(0, query.limit)
-	const notes = await noteViews([...new Set(ranked.map((card) => card.note))], query.raw, sourceOf)
-	const noteById = new Map(notes.map((note) => [note.noteId, note]))
-	const reviews =
+	const ranked = (await readCards(ids))
+		.filter((card) => typeof card?.cardId === 'number')
+		.sort((a, b) => b.lapses - a.lapses)
+		.slice(0, query.limit)
+	// Read notes directly (without re-fetching sibling cards via noteViews/cardsInfo)
+	// and fetch review histories concurrently.
+	const uniqueNoteIds = [...new Set(ranked.map((card) => card.note))]
+	const [rawNotes, reviews] = await Promise.all([
+		readNotes(uniqueNoteIds),
 		ranked.length === 0
-			? {}
-			: await AnkiConnect.invoke<Record<string, RawReview[]>>('getReviewsOfCards', {
+			? Promise.resolve<Record<string, RawReview[]>>({})
+			: AnkiConnect.invoke<Record<string, RawReview[]>>('getReviewsOfCards', {
 					cards: ranked.map((card) => card.cardId)
 				})
+	])
+	const noteById = new Map<
+		number,
+		{ noteId: number; modelName: string; tags: string[]; fields: Record<string, string>; sourceFile?: string }
+	>()
+	for (const note of rawNotes.filter(isKnownNote)) {
+		const fields: Record<string, string> = {}
+		for (const [name, field] of Object.entries(note.fields)) {
+			const value = query.raw ? field.value : fieldText(field.value)
+			if (value !== '') {
+				fields[name] = value
+			}
+		}
+		const sourceFile = sourceOf(note.noteId)
+		noteById.set(note.noteId, {
+			noteId: note.noteId,
+			modelName: note.modelName,
+			tags: note.tags,
+			fields,
+			...(sourceFile === undefined ? {} : { sourceFile })
+		})
+	}
 	return {
 		total: ids.length,
 		cards: ranked.flatMap((card) => {
@@ -340,7 +386,11 @@ export async function collectionMetadata(
 	fieldsDict: Record<string, string[]>,
 	rules: VaultRules
 ): Promise<CollectionMetadata> {
-	const names = await AnkiConnect.invoke<string[]>('modelNames')
+	const [names, decks, tags] = await Promise.all([
+		AnkiConnect.invoke<string[]>('modelNames'),
+		AnkiConnect.invoke<string[]>('deckNames'),
+		AnkiConnect.invoke<string[]>('getTags')
+	])
 	const noteTypes = await Promise.all(
 		names.map(async (name) => {
 			const known = fieldsDict[name]
@@ -352,9 +402,9 @@ export async function collectionMetadata(
 		})
 	)
 	return {
-		decks: await AnkiConnect.invoke<string[]>('deckNames'),
+		decks,
 		noteTypes,
-		tags: await AnkiConnect.invoke<string[]>('getTags'),
+		tags,
 		rules
 	}
 }
