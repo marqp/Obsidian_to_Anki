@@ -434,4 +434,35 @@ describe('stdio transport', () => {
 		expect(replies).toContainEqual({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
 		input.end()
 	})
+
+	it('answers a handler that throws with an internal error, and never answers a notification', async () => {
+		const input = new PassThrough()
+		const output = new PassThrough()
+		const failing = vi.fn(async () => {
+			throw new Error('handler exploded')
+		})
+		runStdio(failing as never, input as never, output as never)
+		const reply = new Promise<string>((resolve) => output.once('data', (chunk) => resolve(String(chunk))))
+		input.write('{"jsonrpc":"2.0","method":"notifications/test"}\n')
+		input.write('{"jsonrpc":"2.0","id":42,"method":"tools/call"}\n')
+		expect(JSON.parse(await reply)).toEqual({
+			jsonrpc: '2.0',
+			id: 42,
+			error: { code: -32603, message: 'handler exploded' }
+		})
+		input.end()
+	})
+
+	it('answers a batch that makes the handler throw', async () => {
+		const input = new PassThrough()
+		const output = new PassThrough()
+		const failing = vi.fn(async () => {
+			throw new Error('handler exploded')
+		})
+		runStdio(failing as never, input as never, output as never)
+		const reply = new Promise<string>((resolve) => output.once('data', (chunk) => resolve(String(chunk))))
+		input.write('[]\n')
+		expect(JSON.parse(await reply)).toMatchObject({ id: null, error: { code: -32603 } })
+		input.end()
+	})
 })
