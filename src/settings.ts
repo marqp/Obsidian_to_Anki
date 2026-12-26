@@ -65,7 +65,7 @@ function createFolderSuggest(
 	app: App,
 	inputEl: HTMLInputElement,
 	folders: () => string[]
-): { onSelect: (cb: (value: string) => void) => void } | null {
+): { onSelect: (cb: (value: string) => void) => void; close: () => void } | null {
 	if (typeof AbstractInputSuggest !== 'function') {
 		return null
 	}
@@ -99,6 +99,7 @@ const SETTINGS_TABS: Array<{ id: SettingsTabId; label: string }> = [
 export class SettingsTab extends PluginSettingTab {
 	declare plugin: MyPlugin
 	activeTab: SettingsTabId = 'general'
+	private fieldsDictRequest?: Promise<Record<string, string[]> | null>
 
 	/**
 	 * A table-cell Setting replaces the cell element itself: the shared
@@ -121,49 +122,37 @@ export class SettingsTab extends PluginSettingTab {
 		this.styleRowSetting(setting, cell)
 	}
 
-	/** Dropdown inside a settings-table cell, saving on every change. */
-	private bindDropdownRow(
-		cell: HTMLElement,
-		options: string[],
-		initial: string,
-		onValue: (value: string) => void
-	): void {
-		const setting = new Setting(cell).addDropdown((dropdown) => {
-			for (const option of options) {
-				dropdown.addOption(option, option)
-			}
-			dropdown.setValue(initial)
-			dropdown.onChange((value) => {
-				onValue(value)
-				this.plugin.scheduleSave()
-			})
-		})
-		this.styleRowSetting(setting, cell)
-	}
-
 	/**
 	 * Fields dictionary for one note type, fetching from Anki when missing.
-	 * Returns null when Anki is unreachable (Notices already shown). Shared
-	 * by the file-link and context dropdowns — the context column previously
-	 * assumed the dict was populated and could throw on a cold vault.
+	 * Deduplicates concurrent requests so opening Settings never fires a
+	 * thundering herd of modelFieldNames calls across 2*N dropdowns.
 	 */
 	private async ensureFieldNames(noteType: string): Promise<string[] | null> {
 		const plugin = this.plugin
 		if (plugin.fields_dict[noteType]) {
 			return plugin.fields_dict[noteType]
 		}
-		plugin.fields_dict = await plugin.loadFieldsDict()
-		if (Object.keys(plugin.fields_dict).length != plugin.note_types.length) {
-			new Notice('Need to connect to Anki to generate fields dictionary...')
-			try {
-				plugin.fields_dict = await plugin.generateFieldsDict()
-				new Notice('Fields dictionary successfully generated!')
-			} catch (_e) {
-				new Notice(await describeConnectionFailure())
-				return null
-			}
+		if (!this.fieldsDictRequest) {
+			this.fieldsDictRequest = (async () => {
+				plugin.fields_dict = await plugin.loadFieldsDict()
+				if (plugin.note_types.some((type) => !plugin.fields_dict[type])) {
+					new Notice('Need to connect to Anki to generate fields dictionary...')
+					try {
+						plugin.fields_dict = await plugin.generateFieldsDict()
+						await plugin.saveAllData()
+						new Notice('Fields dictionary successfully generated!')
+					} catch (_e) {
+						new Notice(await describeConnectionFailure())
+						return null
+					}
+				}
+				return plugin.fields_dict
+			})().finally(() => {
+				this.fieldsDictRequest = undefined
+			})
 		}
-		return plugin.fields_dict[noteType] ?? null
+		const dict = await this.fieldsDictRequest
+		return dict?.[noteType] ?? null
 	}
 
 	private setupFieldDropdown(
@@ -177,12 +166,12 @@ export class SettingsTab extends PluginSettingTab {
 			if (!fieldNames) {
 				return
 			}
+			dropdown.addOption('', '(None)')
 			for (const field of fieldNames) {
 				dropdown.addOption(field, field)
 			}
-			dropdown.setValue(
-				Object.prototype.hasOwnProperty.call(section, noteType) ? section[noteType] : fieldNames[0]
-			)
+			const stored = Object.prototype.hasOwnProperty.call(section, noteType) ? section[noteType] : ''
+			dropdown.setValue(stored && fieldNames.includes(stored) ? stored : '')
 			dropdown.onChange((value) => {
 				onValue(value)
 				this.plugin.scheduleSave()
@@ -195,21 +184,19 @@ export class SettingsTab extends PluginSettingTab {
 		const plugin = this.plugin
 		const regexp_section = plugin.settings['CUSTOM_REGEXPS']
 		const cell = row_cells[1] as HTMLElement
-		const setting = new Setting(cell).addText((text) =>
-			text
-				.setValue(
-					Object.prototype.hasOwnProperty.call(regexp_section, note_type) ? regexp_section[note_type] : ''
-				)
-				.onChange((value) => {
-					plugin.settings['CUSTOM_REGEXPS'][note_type] = value
-					plugin.scheduleSave()
-					// Persist and mark (like Scan Directories): an invalid
-					// pattern is stored but visibly flagged instead of
-					// crashing the scan later.
-					const error = regexpError(value)
-					applyValidationStyle(text.inputEl, error === null ? null : `Invalid regular expression: ${error}`)
-				})
-		)
+		const initial = Object.prototype.hasOwnProperty.call(regexp_section, note_type) ? regexp_section[note_type] : ''
+		const setting = new Setting(cell).addText((text) => {
+			const mark = (value: string): void => {
+				const error = regexpError(value)
+				applyValidationStyle(text.inputEl, error === null ? null : `Invalid regular expression: ${error}`)
+			}
+			text.setValue(initial).onChange((value) => {
+				plugin.settings['CUSTOM_REGEXPS'][note_type] = value
+				plugin.scheduleSave()
+				mark(value)
+			})
+			mark(initial)
+		})
 		this.styleRowSetting(setting, cell)
 	}
 
@@ -219,7 +206,11 @@ export class SettingsTab extends PluginSettingTab {
 			row_cells[2] as HTMLElement,
 			this.plugin.settings.FILE_LINK_FIELDS,
 			(value) => {
-				this.plugin.settings.FILE_LINK_FIELDS[note_type] = value
+				if (value) {
+					this.plugin.settings.FILE_LINK_FIELDS[note_type] = value
+				} else {
+					delete this.plugin.settings.FILE_LINK_FIELDS[note_type]
+				}
 			}
 		)
 	}
@@ -230,7 +221,11 @@ export class SettingsTab extends PluginSettingTab {
 			row_cells[3] as HTMLElement,
 			this.plugin.settings.CONTEXT_FIELDS,
 			(value) => {
-				this.plugin.settings.CONTEXT_FIELDS[note_type] = value
+				if (value) {
+					this.plugin.settings.CONTEXT_FIELDS[note_type] = value
+				} else {
+					delete this.plugin.settings.CONTEXT_FIELDS[note_type]
+				}
 			}
 		)
 	}
@@ -259,7 +254,7 @@ export class SettingsTab extends PluginSettingTab {
 
 			const row_cells = row.children
 
-			row_cells[0].innerHTML = note_type
+			row_cells[0].textContent = note_type
 			this.setup_custom_regexp(note_type, row_cells)
 			this.setup_link_field(note_type, row_cells)
 			this.setup_context_field(note_type, row_cells)
@@ -268,22 +263,32 @@ export class SettingsTab extends PluginSettingTab {
 
 	setup_syntax(parent: HTMLElement) {
 		const plugin = this.plugin
-		const syntax_settings = parent.createEl('h3', { text: 'Syntax Settings' })
+		parent.createEl('h3', { text: 'Syntax Settings' })
 		for (const key of Object.keys(plugin.settings['Syntax'])) {
-			new Setting(syntax_settings).setName(key).addText((text) =>
-				text.setValue(plugin.settings['Syntax'][key]).onChange((value) => {
+			const initial = plugin.settings['Syntax'][key] ?? ''
+			new Setting(parent).setName(key).addText((text) => {
+				const mark = (value: string): boolean => {
+					const empty = value.trim() === ''
+					applyValidationStyle(text.inputEl, empty ? 'Syntax marker cannot be empty.' : null)
+					return !empty
+				}
+				text.setValue(initial).onChange((value) => {
+					if (!mark(value)) {
+						return
+					}
 					plugin.settings['Syntax'][key] = value
 					plugin.scheduleSave()
 				})
-			)
+				mark(initial)
+			})
 		}
 	}
 
 	setup_defaults(parent: HTMLElement) {
 		const plugin = this.plugin
-		const defaults_settings = parent.createEl('h3', { text: 'Defaults' })
+		parent.createEl('h3', { text: 'Defaults' })
 
-		new Setting(defaults_settings)
+		new Setting(parent)
 			.setName('Scan Directories')
 			.setDesc(
 				defaultDescs['Scan Directories'] +
@@ -293,6 +298,13 @@ export class SettingsTab extends PluginSettingTab {
 				// Read-only fallback: loadSettings migration guarantees the array,
 				// but a hand-edited data.json must not crash the render.
 				const storedDirs = plugin.settings.Defaults['Scan Directories'] ?? []
+				const mark = (dirs: string[]): void => {
+					const invalid = dirs.filter((dir) => !isExistingFolder(plugin.app, dir))
+					applyValidationStyle(
+						text.inputEl,
+						invalid.length > 0 ? `Not a folder in this vault: ${invalid.join(', ')}` : null
+					)
+				}
 				text.setValue(storedDirs.join('\n'))
 					.setPlaceholder('path/to/folder1\npath/to/folder2')
 					.onChange((value) => {
@@ -302,14 +314,9 @@ export class SettingsTab extends PluginSettingTab {
 							.filter((dir) => dir !== '')
 						plugin.settings.Defaults['Scan Directories'] = scanDirs
 						plugin.scheduleSave()
-						// Inline validation: unknown paths get a red border via
-						// the Obsidian theme variable, cleared when fixed or empty.
-						const invalid = scanDirs.filter((dir) => !isExistingFolder(plugin.app, dir))
-						applyValidationStyle(
-							text.inputEl,
-							invalid.length > 0 ? `Not a folder in this vault: ${invalid.join(', ')}` : null
-						)
+						mark(scanDirs)
 					})
+				mark(storedDirs)
 				text.inputEl.rows = 5
 				text.inputEl.cols = 30
 			})
@@ -322,7 +329,7 @@ export class SettingsTab extends PluginSettingTab {
 			const defaultValue = plugin.settings['Defaults'][key]
 			if (key === 'Local API Port' && typeof defaultValue === 'number') {
 				// A port is not a 0-360 slider: free text with range validation.
-				new Setting(defaults_settings)
+				new Setting(parent)
 					.setName(key)
 					.setDesc(defaultDescs[key])
 					.addText((text) =>
@@ -341,7 +348,7 @@ export class SettingsTab extends PluginSettingTab {
 						})
 					)
 			} else if (typeof defaultValue === 'string') {
-				new Setting(defaults_settings)
+				new Setting(parent)
 					.setName(key)
 					.setDesc(defaultDescs[key])
 					.addText((text) =>
@@ -349,12 +356,17 @@ export class SettingsTab extends PluginSettingTab {
 							plugin.settings['Defaults'][key] = value
 							plugin.scheduleSave()
 							if (key === 'Local API Token') {
-								plugin.scheduleApiRestart()
+								plugin.scheduleApiRestart(() => {
+									const current = plugin.settings.Defaults['Local API Token']
+									if (typeof current === 'string' && current !== value) {
+										text.setValue(current)
+									}
+								})
 							}
 						})
 					)
 			} else if (typeof defaultValue === 'boolean') {
-				new Setting(defaults_settings)
+				new Setting(parent)
 					.setName(key)
 					.setDesc(defaultDescs[key])
 					.addToggle((toggle) =>
@@ -368,7 +380,7 @@ export class SettingsTab extends PluginSettingTab {
 						})
 					)
 			} else if (typeof defaultValue === 'number') {
-				new Setting(defaults_settings)
+				new Setting(parent)
 					.setName(key)
 					.setDesc(defaultDescs[key])
 					.addSlider((slider) => {
@@ -428,11 +440,12 @@ export class SettingsTab extends PluginSettingTab {
 		const configuredPaths = Array.from(
 			new Set([...Object.keys(plugin.settings.FOLDER_DECKS), ...Object.keys(plugin.settings.FOLDER_TAGS)])
 		).sort()
+		const configuredSet = new Set(configuredPaths)
 
 		const allFolders = this.get_folders()
 		const availableFolders = allFolders
 			.map((f) => f.path)
-			.filter((p) => !configuredPaths.includes(p))
+			.filter((p) => !configuredSet.has(p))
 			.sort()
 
 		if (availableFolders.length > 0) {
@@ -446,6 +459,8 @@ export class SettingsTab extends PluginSettingTab {
 					const suggest = createFolderSuggest(plugin.app, text.inputEl, () => availableFolders)
 					suggest?.onSelect((value) => {
 						selectedFolderToAdd = value
+						text.setValue(value)
+						suggest.close()
 						applyValidationStyle(text.inputEl, null)
 					})
 					text.onChange((value) => {
@@ -508,7 +523,7 @@ export class SettingsTab extends PluginSettingTab {
 
 			const row_cells = row.children
 
-			row_cells[0].innerHTML = folderPath
+			row_cells[0].textContent = folderPath
 			this.setup_folder_deck(folderPath, row_cells)
 			this.setup_folder_tag(folderPath, row_cells)
 
@@ -528,8 +543,8 @@ export class SettingsTab extends PluginSettingTab {
 
 	setup_buttons(parent: HTMLElement) {
 		const plugin = this.plugin
-		const action_buttons = parent.createEl('h3', { text: 'Actions' })
-		new Setting(action_buttons)
+		parent.createEl('h3', { text: 'Actions' })
+		new Setting(parent)
 			.setName('Regenerate Note Type Table')
 			.setDesc('Connect to Anki to regenerate the table with new note types, or get rid of deleted note types.')
 			.addButton((button) => {
@@ -540,18 +555,9 @@ export class SettingsTab extends PluginSettingTab {
 						new Notice('Need to connect to Anki to update note types...')
 						try {
 							plugin.note_types = await AnkiConnect.invoke('modelNames')
+							// Always refresh fields_dict so renamed types and added/removed fields stay in sync.
+							plugin.fields_dict = await plugin.generateFieldsDict()
 							plugin.regenerateSettingsRegexps()
-							plugin.fields_dict = await plugin.loadFieldsDict()
-							if (Object.keys(plugin.fields_dict).length != plugin.note_types.length) {
-								new Notice('Need to connect to Anki to generate fields dictionary...')
-								try {
-									plugin.fields_dict = await plugin.generateFieldsDict()
-									new Notice('Fields dictionary successfully generated!')
-								} catch (_e) {
-									new Notice(await describeConnectionFailure())
-									return
-								}
-							}
 							await plugin.saveAllData()
 							this.setup_display()
 							new Notice('Note types updated!')
@@ -560,7 +566,7 @@ export class SettingsTab extends PluginSettingTab {
 						}
 					})
 			})
-		new Setting(action_buttons)
+		new Setting(parent)
 			.setName('Test AnkiConnect Connection')
 			.setDesc('Check that Anki is reachable and report whether it requires an API key.')
 			.addButton((button) => {
@@ -573,7 +579,7 @@ export class SettingsTab extends PluginSettingTab {
 						new Notice(probe.message)
 					})
 			})
-		new Setting(action_buttons)
+		new Setting(parent)
 			.setName('Clear Media Cache')
 			.setDesc(
 				`Clear the cached list of media filenames that have been added to Anki.
@@ -591,7 +597,7 @@ export class SettingsTab extends PluginSettingTab {
 						new Notice('Media Cache cleared successfully!')
 					})
 			})
-		new Setting(action_buttons)
+		new Setting(parent)
 			.setName('Clear File Hash Cache')
 			.setDesc(
 				`Clear the cached dictionary of file hashes that the plugin has scanned before.
@@ -611,7 +617,7 @@ export class SettingsTab extends PluginSettingTab {
 	}
 	setup_ignore_files(parent: HTMLElement) {
 		const plugin = this.plugin
-		const ignored_files_settings = parent.createEl('h3', { text: 'Ignored File Settings' })
+		parent.createEl('h3', { text: 'Ignored File Settings' })
 		// Read-only fallback like the Scan Directories textarea above.
 		const storedGlobs = plugin.settings.IGNORED_FILE_GLOBS ?? DEFAULT_IGNORED_FILE_GLOBS
 		const descriptionFragment = document.createDocumentFragment()
@@ -624,7 +630,7 @@ export class SettingsTab extends PluginSettingTab {
 		})
 		descriptionFragment.createEl('span', { text: ' for more information, examples and further resources.' })
 
-		new Setting(ignored_files_settings)
+		new Setting(parent)
 			.setName('Patterns to ignore')
 			.setDesc(descriptionFragment)
 			.addTextArea((text) => {
@@ -653,36 +659,57 @@ export class SettingsTab extends PluginSettingTab {
 		})
 		const tab_bar = containerEl.createEl('div', { cls: 'o2a-tabs' })
 		const panels = new Map<SettingsTabId, HTMLElement>()
+		const buttons = new Map<SettingsTabId, HTMLElement>()
+		const rendered = new Set<SettingsTabId>()
+
 		for (const tab of SETTINGS_TABS) {
 			panels.set(tab.id, containerEl.createEl('div', { cls: 'o2a-tab-panel' }))
 		}
-		for (const tab of SETTINGS_TABS) {
-			const button = tab_bar.createEl('button', { cls: 'o2a-tab', text: tab.label })
-			button.setAttr('aria-selected', String(tab.id === this.activeTab))
-			if (tab.id === this.activeTab) {
-				button.addClass('o2a-tab-active')
+
+		const renderPanel = (id: SettingsTabId): void => {
+			if (rendered.has(id)) {
+				return
 			}
-			button.addEventListener('click', () => {
-				this.activeTab = tab.id
-				this.setup_display()
-			})
-		}
-		const show = (id: SettingsTabId): HTMLElement => {
 			const panel = panels.get(id)
 			if (!panel) {
 				throw new Error(`Unknown settings tab: ${id}`)
 			}
-			return panel
+			rendered.add(id)
+			if (id === 'general') {
+				this.setup_defaults(panel)
+			} else if (id === 'notes') {
+				this.setup_note_table(panel)
+				this.setup_syntax(panel)
+			} else if (id === 'folders') {
+				this.setup_folder_table(panel)
+				this.setup_ignore_files(panel)
+			} else if (id === 'actions') {
+				this.setup_buttons(panel)
+			}
 		}
-		for (const [id, panel] of panels) {
-			panel.style.display = id === this.activeTab ? '' : 'none'
+
+		const activateTab = (id: SettingsTabId): void => {
+			this.activeTab = id
+			renderPanel(id)
+			for (const [tabId, panel] of panels) {
+				panel.style.display = tabId === id ? '' : 'none'
+			}
+			for (const [tabId, button] of buttons) {
+				button.setAttr('aria-selected', String(tabId === id))
+				if (tabId === id) {
+					button.addClass('o2a-tab-active')
+				} else {
+					button.removeClass('o2a-tab-active')
+				}
+			}
 		}
-		this.setup_defaults(show('general'))
-		this.setup_note_table(show('notes'))
-		this.setup_syntax(show('notes'))
-		this.setup_folder_table(show('folders'))
-		this.setup_ignore_files(show('folders'))
-		this.setup_buttons(show('actions'))
+
+		for (const tab of SETTINGS_TABS) {
+			const button = tab_bar.createEl('button', { cls: 'o2a-tab', text: tab.label })
+			buttons.set(tab.id, button)
+			button.addEventListener('click', () => activateTab(tab.id))
+		}
+		activateTab(this.activeTab)
 	}
 
 	async display() {
