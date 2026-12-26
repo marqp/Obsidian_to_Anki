@@ -1016,3 +1016,18 @@ describe('formatDryRunSummary', () => {
 		)
 	})
 })
+
+describe('filesChanged', () => {
+	it('with everyFile, counts only the files that have something to report', async () => {
+		const { setTransport } = await import('../../src/anki')
+		setTransport({ invoke: vi.fn(async () => []) })
+		const [changed] = createManagerFiles(createParsedSettings(), [], [{ deckName: 'Default', modelName: 'Basic' }])
+		const [same] = createManagerFiles(createParsedSettings(), [], [])
+		same.path = 'same.md'
+		const options = { hasNoteTypeChanges: false, orphanNoteIds: [] }
+
+		const every = await collectDryRunState([changed, same], { ...options, everyFile: true })
+		expect([every.filesChanged, every.filesTotal]).toEqual([1, 2])
+		expect((await collectDryRunState([changed, same], options)).filesChanged).toBe(2)
+	})
+})

@@ -814,6 +814,8 @@ describe('ScanReport', () => {
 		const every = await h.orchestrator.runDryRun({ everyFile: true })
 		expect(findMediaDifferences).toHaveBeenCalledTimes(1)
 		expect(every.issues).toEqual([differs])
+		// The file with the new note, and a.md, which only has a media difference.
+		expect(every.filesChanged).toBe(2)
 
 		await h.orchestrator.scanVault(undefined, { everyFile: true })
 		expect(findMediaDifferences).toHaveBeenCalledTimes(1)

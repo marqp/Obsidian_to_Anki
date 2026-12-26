@@ -674,7 +674,8 @@ export class ScanOrchestrator {
 			supportsUpdateNoteModel,
 			orphanNoteIds: manager.orphanNoteIds,
 			orphanFileById: manager.orphanFileById(),
-			includeDiff
+			includeDiff,
+			everyFile
 		})
 		summary.filesTotal = totalFiles
 		// The full comparison covers what the plan reports, and names the note files.
@@ -683,6 +684,12 @@ export class ScanOrchestrator {
 		const mediaIssues = everyFile
 			? await manager.findMediaDifferences(media.paths)
 			: [...missingMedia, ...media.issues]
+		const issues = [...manager.ownFiles.flatMap((file) => file.parseIssues), ...summary.issues, ...mediaIssues]
+		if (everyFile) {
+			// collectDryRunState() ran before the media comparison, so count those files too.
+			const reported = [...summary.changes, ...issues].map((entry) => entry.file)
+			summary.filesChanged = new Set(reported.filter((path) => path !== '')).size
+		}
 		this.emitDryRunPreview(summary)
 		return {
 			...emptyReport('completed', true),
@@ -693,7 +700,7 @@ export class ScanOrchestrator {
 			deleted: summary.wouldDelete,
 			converted: summary.wouldConvert,
 			resentMedia: media.resent,
-			issues: [...manager.ownFiles.flatMap((file) => file.parseIssues), ...summary.issues, ...mediaIssues],
+			issues,
 			details: { decks: summary.decks, changes: summary.changes }
 		}
 	}

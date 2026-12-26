@@ -134,6 +134,8 @@ export async function collectDryRunState(
 		orphanFileById?: Map<number, string>
 		/** Add the before and after text to each update. */
 		includeDiff?: boolean
+		/** Every file was read, changed or not, so only those with something to report count as changed. */
+		everyFile?: boolean
 	}
 ): Promise<DryRunSummary> {
 	const changes: DryRunChange[] = []
@@ -268,24 +270,28 @@ export async function collectDryRunState(
 		}
 	}
 
+	const allChanges: DryRunChange[] = [
+		...changes,
+		...explicitDeletes,
+		...orphanNoteIds.map((noteId) => ({
+			kind: 'delete' as const,
+			file: orphanFileById?.get(noteId) ?? '',
+			noteId,
+			deleteReason: 'orphan' as const
+		}))
+	]
+	const reported = [...allChanges, ...issues, ...files.flatMap((file) => file.parseIssues ?? [])]
+	const reportedFiles = new Set(reported.map((entry) => entry.file).filter((path) => path !== ''))
+
 	return {
-		filesChanged: files.length,
+		filesChanged: options.everyFile ? reportedFiles.size : files.length,
 		filesTotal: files.length,
 		wouldAdd,
 		wouldUpdate,
 		wouldDelete: explicitDeletes.length + orphanNoteIds.length,
 		wouldConvert,
 		decks: collectDeckStats(uniqueCardIds, deckByCardId, cardInfoById),
-		changes: [
-			...changes,
-			...explicitDeletes,
-			...orphanNoteIds.map((noteId) => ({
-				kind: 'delete' as const,
-				file: orphanFileById?.get(noteId) ?? '',
-				noteId,
-				deleteReason: 'orphan' as const
-			}))
-		],
+		changes: allChanges,
 		issues
 	}
 }
