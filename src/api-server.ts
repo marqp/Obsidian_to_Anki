@@ -113,7 +113,12 @@ function tokenMatches(expected: string, presented: string): boolean {
 	return timingSafeEqual(sha256(expected), sha256(presented))
 }
 
+const MAX_SUBJECT_LENGTH = 200
+
 function send(res: ServerResponse, status: number, body: unknown): void {
+	if (res.headersSent || res.writableEnded || res.destroyed) {
+		return
+	}
 	const payload = JSON.stringify(body)
 	res.writeHead(status, {
 		'Content-Type': 'application/json; charset=utf-8',
@@ -143,7 +148,11 @@ function readImportSelection(body: Record<string, unknown>): ImportSelection {
 			subjects === null ||
 			Array.isArray(subjects) ||
 			!Object.entries(subjects).every(
-				([id, subject]) => /^\d+$/.test(id) && typeof subject === 'string' && subject.trim() !== ''
+				([id, subject]) =>
+					/^\d+$/.test(id) &&
+					typeof subject === 'string' &&
+					subject.trim() !== '' &&
+					subject.length <= MAX_SUBJECT_LENGTH
 			))
 	) {
 		throw new HttpError(400, '"subjects" must map note IDs to subject names.')
@@ -280,6 +289,10 @@ export class LocalApiServer {
 			// 127.0.0.1 explicitly: never expose the vault on the LAN.
 			server.listen(this.config.port, '127.0.0.1', () => {
 				server.off('error', reject)
+				// Keep a runtime error listener so socket errors never crash the renderer.
+				server.on('error', (error) => {
+					console.error('[Obsidian_to_Anki] local API server error:', error)
+				})
 				this.server = server
 				resolve()
 			})
@@ -323,7 +336,16 @@ export class LocalApiServer {
 				res.setHeader('WWW-Authenticate', 'Bearer')
 				throw new HttpError(401, 'Missing or invalid bearer token.')
 			}
-			const route = new URL(req.url ?? '/', 'http://localhost').pathname
+			const rawUrl = req.url ?? '/'
+			if (rawUrl.startsWith('//')) {
+				throw new HttpError(400, 'Malformed request URL.')
+			}
+			let route: string
+			try {
+				route = new URL(rawUrl, 'http://localhost').pathname
+			} catch {
+				throw new HttpError(400, 'Malformed request URL.')
+			}
 			await this.route(req, res, route)
 		} catch (error) {
 			if (error instanceof HttpError) {
