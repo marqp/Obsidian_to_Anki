@@ -1,7 +1,7 @@
 import { AllFile, buildLineOffsets, fencedCodeSpans, lineAtOffset } from './file'
 import type { ScanIssue } from './files-manager'
 import type { FileData } from './interfaces/settings-interface'
-import { escapeRegex } from './constants'
+import { escapeRegex, NOTE_ID_PATTERN } from './constants'
 
 type ValidationKind =
 	| Extract<
@@ -52,7 +52,7 @@ export interface ValidationOptions {
 	existingIds?: ReadonlySet<number>
 }
 
-const ID_PATTERN = /(?:<!--)?ID: (\d+)/g
+const ID_PATTERN = new RegExp(`(?:<!--)?${NOTE_ID_PATTERN}`, 'g')
 const SNIPPET_LENGTH = 100
 
 function lineAt(text: string, position: number): number {
@@ -189,9 +189,9 @@ const PARSER_KINDS: ReadonlySet<string> = new Set([
 	'invalid-custom-regexp'
 ])
 
-/** First offset of `ID: noteId` outside fenced code blocks and DELETE lines. */
+/** First offset of `ID: noteId` outside closed fenced code blocks and DELETE lines. */
 function findLiveNoteIdOffset(text: string, noteId: number, emptyRegexp: RegExp): number {
-	const ignore: Array<[number, number]> = [...fencedCodeSpans(text)]
+	const ignore: Array<[number, number]> = [...fencedCodeSpans(text, true)]
 	for (const match of text.matchAll(emptyRegexp)) {
 		ignore.push([match.index, match.index + match[0].length])
 	}

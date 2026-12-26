@@ -6,6 +6,7 @@ Upstream `ObsidianToAnki/Obsidian_to_Anki` has been stalled since Feb 2024 and e
 
 - **Preserve strict upstream parity across parse/format:** Rejected because it leaves Windows vaults, code-heavy flashcards, and multi-paragraph cards permanently broken.
 - **Fix only bugs unexercised by existing parity fixtures:** Rejected because correctness would be dictated arbitrarily by historical fixture coverage rather than user impact.
+- **Require a Note ID to stand alone on its line:** Rejected because an ID whose line was joined to the text above would be missed, and its **Note** created again without its review history. Only a number too short to be an Anki ID (up to 9 digits) is read as text, so `COVID: 19` stays in the card.
 
 ## Consequences
 

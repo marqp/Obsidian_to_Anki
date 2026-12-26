@@ -8,6 +8,19 @@ export const OBS_DISPLAY_MATH_REGEXP: RegExp = /\$\$([\s\S]*?)\$\$/g
 export const OBS_CODE_REGEXP: RegExp = /(?<!`)`(?=[^`])[\s\S]*?`/g
 export const OBS_DISPLAY_CODE_REGEXP: RegExp = /```[\s\S]*?```/g
 
+/**
+ * A note ID as the plugin stamps it: `ID: 123`. A short number glued to a word (`COVID: 19`)
+ * is text. A long one is still an ID, because an inline note may end without a space.
+ */
+export const NOTE_ID_PATTERN: string = String.raw`(?!(?<=[A-Za-z0-9_\u00C0-\u024F])ID: \d{1,9}(?!\d))ID: (\d+)`
+
+/**
+ * Inside a block or a custom-regexp note the ID has a line of its own, so a short number
+ * after other text (`Back: Patient ID: 19`) is text too. A commented or a long ID still counts
+ * there, in case a line was joined by hand: missing it would create the note again.
+ */
+export const BLOCK_NOTE_ID_PATTERN: string = String.raw`(?!(?<!(?:^|[\r\n])[ \t]*|<!--)ID: \d{1,9}(?!\d))ID: (\d+)`
+
 export function escapeRegex(str: string): string {
 	// Got from stackoverflow - https://stackoverflow.com/questions/3561493/is-there-a-regexp-escape-function-in-javascript
 	return str.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')

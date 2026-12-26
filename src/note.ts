@@ -8,10 +8,11 @@ import { AnkiConnectNote, ParsedNote } from './interfaces/note-interface'
 import { FIELDS_DICT, FROZEN_FIELDS_DICT } from './interfaces/field-interface'
 import { FileData } from './interfaces/settings-interface'
 import { occlusionProblem } from './occlusion'
+import { BLOCK_NOTE_ID_PATTERN, NOTE_ID_PATTERN } from './constants'
 
 const TAG_PREFIX: string = 'Tags: '
 export const TAG_SEP: string = ' '
-export const ID_REGEXP_STR: string = String.raw`(?:\r?\n)?(?:<!--)?(?:ID: (\d+)[^\r\n]*)`
+export const ID_REGEXP_STR: string = String.raw`(?:\r?\n)?(?:<!--)?(?:${BLOCK_NOTE_ID_PATTERN}[^\r\n]*)`
 export const TAG_REGEXP_STR: string = String.raw`(Tags: [^\r\n]*)`
 // Matches valid Obsidian #tags (must contain at least one letter, emoji, underscore,
 // or hyphen — never bare `##` or `#1`) while skipping <pre>, <code>, and HTML tags (ADR 0004).
@@ -153,7 +154,7 @@ export abstract class AbstractNote {
 	note_type: string
 	field_names: string[] = []
 	current_field = ''
-	ID_REGEXP: RegExp = /(?:<!--)?ID: (\d+)/
+	ID_REGEXP: RegExp = new RegExp(`(?:<!--)?${BLOCK_NOTE_ID_PATTERN}`)
 	formatter: FormatConverter
 	curly_cloze: boolean
 	highlights_to_cloze: boolean
@@ -277,7 +278,7 @@ export class Note extends AbstractNote {
 
 export class InlineNote extends AbstractNote {
 	static TAG_REGEXP: RegExp = /Tags: (.*)/
-	static ID_REGEXP: RegExp = /(?:<!--)?ID: (\d+)/
+	static ID_REGEXP: RegExp = new RegExp(`(?:<!--)?${NOTE_ID_PATTERN}`)
 	static TYPE_REGEXP: RegExp = /\[(.*?)\]/
 
 	getSplitText(): string[] {

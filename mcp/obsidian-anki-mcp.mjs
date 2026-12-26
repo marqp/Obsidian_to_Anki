@@ -783,7 +783,11 @@ export function runStdio(handle = createHandler(), input = process.stdin, output
 					write(reply)
 				}
 			} catch (error) {
-				const id = typeof message === 'object' && message !== null && 'id' in message ? message.id : null
+				// A notification has no id and never gets a reply.
+				if (typeof message === 'object' && message !== null && !Array.isArray(message) && !('id' in message)) {
+					return
+				}
+				const id = message?.id ?? null
 				write({
 					jsonrpc: '2.0',
 					id,

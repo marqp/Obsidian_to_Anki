@@ -27,6 +27,8 @@ import { CachedMetadata, HeadingCache } from 'obsidian'
 
 const double_regexp: RegExp = /(?:\r\n|\r|\n)((?:\r\n|\r|\n)(?:<!--)?ID: \d+)/g
 
+const NOTE_ID_REGEXP: RegExp = new RegExp(`(?:<!--)?${c.NOTE_ID_PATTERN}`)
+
 function id_to_str(identifier: number, inline: boolean = false, comment: boolean = false): string {
 	let result = 'ID: ' + identifier.toString()
 	if (comment) {
@@ -83,7 +85,7 @@ function issueSnippet(noteText: string): string {
 
 /** The first ID line anywhere in a block, for issues about blocks that are not sent. */
 function existingIdIn(noteText: string): number | undefined {
-	const match = /(?:<!--)?ID: (\d+)/.exec(noteText)
+	const match = NOTE_ID_REGEXP.exec(noteText)
 	return match ? parseInt(match[1], 10) : undefined
 }
 
@@ -172,7 +174,7 @@ export function extractLiveNoteIds(
 	const fenced = fencedCodeSpans(content, true)
 	const blockIds = fenced.length === 0 ? [] : mergeIntervals(blockRegexps.flatMap((re) => blockIdSpans(re, content)))
 	const ids: number[] = []
-	for (const match of content.matchAll(/(?:<!--)?ID: (\d+)/g)) {
+	for (const match of content.matchAll(new RegExp(NOTE_ID_REGEXP, 'g'))) {
 		const position = match.index ?? 0
 		if (pointInMergedIntervals(position, deleted)) {
 			continue
@@ -479,8 +481,11 @@ abstract class AbstractFile {
 	abstract scanFile(): void
 
 	scanDeletions() {
+		const fenced = fencedCodeSpans(this.file, true)
 		for (const match of this.file.matchAll(this.data.EMPTY_REGEXP)) {
-			this.notes_to_delete.push(parseInt(match[1]))
+			if (!pointInMergedIntervals(match.index, fenced)) {
+				this.notes_to_delete.push(parseInt(match[1]))
+			}
 		}
 	}
 
@@ -521,7 +526,17 @@ abstract class AbstractFile {
 	abstract writeIDs(): void
 
 	removeEmpties() {
-		this.file = this.file.replace(this.data.EMPTY_REGEXP, '')
+		const fenced = fencedCodeSpans(this.file, true)
+		const removed = spans(this.data.EMPTY_REGEXP, this.file).filter(
+			([start]) => !pointInMergedIntervals(start, fenced)
+		)
+		let text = ''
+		let cursor = 0
+		for (const [start, end] of removed) {
+			text += this.file.slice(cursor, start)
+			cursor = end
+		}
+		this.file = text + this.file.slice(cursor)
 	}
 
 	getCreateDecks(): AnkiConnect.AnkiConnectRequest {

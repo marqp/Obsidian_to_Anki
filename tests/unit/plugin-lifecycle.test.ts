@@ -3,8 +3,9 @@ import MyPlugin from '../../main.ts'
 import * as AnkiConnect from '../../src/anki'
 import type { StoredPluginData } from '../../src/interfaces/settings-interface'
 import type { ApiHandlers } from '../../src/api-server'
-import type { ScanReport } from '../../src/scan-orchestrator'
+import { ScanOrchestrator, type ScanReport } from '../../src/scan-orchestrator'
 import { TFile, TFolder } from 'obsidian'
+import { clearNotices, createdNotices } from '../mocks/obsidian'
 
 function makePlugin(): MyPlugin {
 	const plugin = new MyPlugin({} as never, {} as never)
@@ -302,5 +303,83 @@ describe('onExternalSettingsChange', () => {
 		)
 		await plugin.saveAllData()
 		expect(resolved).toBe(true)
+	})
+})
+
+describe('first run with Anki closed', () => {
+	it('registers the settings tab and commands, saves nothing, and reads the note types later', async () => {
+		const closed = {
+			invoke: async () => {
+				throw new Error('connect ECONNREFUSED 127.0.0.1:8765')
+			}
+		}
+		AnkiConnect.setTransport(closed)
+		clearNotices()
+		const plugin = makePlugin()
+		vi.spyOn(plugin, 'loadData').mockResolvedValue(null)
+		const addSettingTab = vi.spyOn(plugin, 'addSettingTab')
+		const addCommand = vi.spyOn(plugin, 'addCommand')
+
+		await plugin.onload()
+
+		expect(addSettingTab).toHaveBeenCalled()
+		expect(addCommand).toHaveBeenCalled()
+		expect(plugin.saveData).not.toHaveBeenCalled()
+		expect(createdNotices).toHaveLength(2)
+		// onload() installs the real transport.
+		AnkiConnect.setTransport(closed)
+		expect(await plugin.ensureNoteTypes()).toBe(false)
+
+		const invoke = vi.fn(async (action: string) => (action === 'modelNames' ? ['Basic'] : ['Front', 'Back']))
+		AnkiConnect.setTransport({ invoke })
+		expect(await Promise.all([plugin.ensureNoteTypes(), plugin.ensureNoteTypes()])).toEqual([true, true])
+		expect(invoke.mock.calls.filter(([action]) => action === 'modelNames')).toHaveLength(1)
+		expect(plugin.saveData).toHaveBeenCalledTimes(1)
+		expect(plugin.fields_dict).toEqual({ Basic: ['Front', 'Back'] })
+		expect(plugin.settings.CUSTOM_REGEXPS).toEqual({ Basic: '' })
+		expect(plugin.settings.FILE_LINK_FIELDS).toEqual({ Basic: 'Front' })
+	})
+})
+
+describe('note types missing from stored settings', () => {
+	it('are read at boot without losing the stored file hashes', async () => {
+		AnkiConnect.setTransport({ invoke: async () => [] })
+		const plugin = makePlugin()
+		const settings = await plugin.getDefaultSettings()
+		const hashes = { 'a.md': { hash: 'h', noteIds: [1] } }
+		vi.spyOn(plugin, 'loadData').mockResolvedValue({ settings, 'File Hashes': hashes, fields_dict: {} })
+		vi.spyOn(AnkiConnect, 'invoke').mockImplementation(
+			async (action: string) => (action === 'modelNames' ? ['Basic'] : ['Front']) as never
+		)
+
+		await plugin.onload()
+
+		expect(plugin.fields_dict).toEqual({ Basic: ['Front'] })
+		const saves = vi.mocked(plugin.saveData).mock.calls.map(([data]) => data as StoredPluginData)
+		expect(saves.length).toBeGreaterThan(0)
+		for (const saved of saves) {
+			expect(saved['File Hashes']).toEqual(hashes)
+		}
+		vi.restoreAllMocks()
+	})
+})
+
+describe('Scan Current File', () => {
+	it('scans nothing when no file is open', async () => {
+		AnkiConnect.setTransport({ invoke: async () => [] })
+		const plugin = makePlugin()
+		const settings = await plugin.getDefaultSettings()
+		vi.spyOn(plugin, 'loadData').mockResolvedValue({ settings, fields_dict: { Basic: ['Front'] } })
+		const addCommand = vi.spyOn(plugin, 'addCommand')
+		plugin.app = { workspace: { getActiveFile: () => null } } as never
+		await plugin.onload()
+		const scan = vi.spyOn(ScanOrchestrator.prototype, 'scanVault')
+
+		const command = addCommand.mock.calls.map(([c]) => c).find((c) => /current file/i.test(c.name))
+		expect(command).toBeDefined()
+		await command?.callback?.()
+
+		expect(scan).not.toHaveBeenCalled()
+		scan.mockRestore()
 	})
 })

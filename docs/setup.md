@@ -27,9 +27,11 @@
 }
 ```
 
-7. Restart Anki. With Anki running, reload Obsidian — the plugin generates its settings on load.
+7. Restart Anki.
 
-You do not need Anki running to open Obsidian afterwards, only to scan.
+Anki can be closed when you first enable the plugin. The settings and commands still
+appear, and the note types are read from Anki at the next scan, or when you open
+Settings → Notes with Anki running. After that, only scans and dry-runs need Anki.
 
 ## Verify the install
 

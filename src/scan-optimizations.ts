@@ -1,5 +1,6 @@
 import { createHash } from 'crypto'
 import type { FileData, ParsedSettings } from './interfaces/settings-interface'
+import { NOTE_ID_PATTERN } from './constants'
 
 /** How long a scan may hold Obsidian's thread before it lets a frame be drawn. */
 export const FRAME_BUDGET_MS = 16
@@ -92,7 +93,7 @@ export function findOrphanedNoteIds(
 	return Array.from(orphans)
 }
 
-export const ANKI_ID_LINE_REGEXP = /(?:<!--)?ID: (\d+)/
+export const ANKI_ID_LINE_REGEXP = new RegExp(`(?:<!--)?${NOTE_ID_PATTERN}`)
 
 /**
  * Extract the Anki note ID from a line of text. Returns null when the line

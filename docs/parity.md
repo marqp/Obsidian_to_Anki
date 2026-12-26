@@ -1,8 +1,8 @@
 # Checking that the vault and Anki match
 
 A normal scan or dry-run skips files that did not change, so an empty result says
-nothing about them. To compare the whole vault with Anki, run a dry-run with
-`everyFile`. It writes nothing.
+nothing about them. To compare the whole vault with Anki, run a **full dry-run**: a
+dry-run with `everyFile`. It writes nothing.
 
 - Local API: `POST /dry-run` with `{"everyFile": true}`
 - MCP bridge: `anki_dry_run` with `everyFile`
@@ -10,7 +10,8 @@ nothing about them. To compare the whole vault with Anki, run a dry-run with
 Add `path` to check one file. Both need the [Local API](./usage.md) turned on.
 
 The vault and Anki match when the report shows `added`, `updated` and `deleted` at
-0, and both `resentMedia` and `issues` are empty.
+0, and both `resentMedia` and `issues` are empty. `filesChanged` counts only the files
+with something to report, and `filesTotal` all the files read.
 
 ## What it compares
 
@@ -22,7 +23,7 @@ The vault and Anki match when the report shows `added`, `updated` and `deleted` 
 | Decks | `updated`, when a card sits in another deck |
 | Media | The bytes of each cited file against Anki's copy: `resentMedia`, `media-differs` or `media-missing` |
 
-Comparing every cited file takes one request per file, so only `everyFile` does it.
+Comparing every cited file takes one request per file, so only a full dry-run does it.
 
 ## What stays outside the Markdown
 
@@ -54,10 +55,10 @@ image is enough for the next scan to act, with no note changing:
 - **Files sent before records existed** get one when a scan finds Anki holds the same
   bytes, up to 100 files per scan, so they are covered after a few scans.
 - **`media-differs` appears once per change** in a real scan, as a notice and in the
-  report. An `everyFile` dry-run shows it for as long as the files differ.
-- **Scanning one file leaves media alone.** So does a scan you confirm through
-  `Confirm Before Sync`, as its window does not list media. Scheduled and API scans
-  of the whole vault still send.
+  report. A full dry-run shows it for as long as the files differ.
+- **Scanning a file, a list of files or a folder leaves changed media alone.** Only
+  whole-vault scans send it, scheduled and API ones included. `Preview Sync` and
+  `Confirm Before Sync` list the media first and send it when you confirm.
 
 A dry-run lists in `resentMedia` what a scan would send, and writes nothing.
 

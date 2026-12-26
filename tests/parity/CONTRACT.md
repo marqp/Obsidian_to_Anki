@@ -128,6 +128,10 @@ structural diff by design and serve as living documentation:
 - **Correctness over upstream legacy bugs (ADR 0004):**
   - `crlf-trailing`: the fork supports Windows CRLF (`\r\n`) across block, frozen, deck,
     tag, delete, and ID regexes plus frontmatter boundaries; upstream misses CRLF blocks.
+  - **Text that looks like an ID:** a short number after a word that ends in "ID" (`COVID: 19`), or
+    after other text on the last line of a block (`Back: Patient ID: 19`), is card text. Upstream
+    reads it as the note's ID and drops the line.
+  - **`DELETE` in a closed fenced code block** is an example and deletes nothing.
   - **Code before math:** display/inline code is censored before `$...$` math conversion,
     preventing shell/code variables like `` `$HOME/$USER` `` from turning into LaTeX math.
     A single-`$` pair with code between its signs is not math either; `$$...$$` keeps its backticks.

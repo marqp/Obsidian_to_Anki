@@ -27,14 +27,14 @@ files; the full list is in the console as `scan issues: [...]`.
 
 Each entry in `issues` names its file and, when it belongs to one note, its line
 and the start of its text. A dry-run lists the ones the parser finds and notes whose
-type differs from Anki. With `everyFile` it also lists media problems.
+type differs from Anki. A full dry-run (`everyFile`) also lists media problems.
 
 | `kind` | Meaning | Tried again next scan |
 |---|---|---|
 | `cloze-without-deletions` | Cloze note with no deletion, or Image Occlusion note without an image, without a mask or with a mask Anki could not draw; it was not sent | No, fix the note |
 | `occlusion-image-missing` | Image Occlusion note whose image is not in the vault. A new note is not created, and a note with an ID keeps what it has in Anki | Yes, so adding the image is enough |
 | `unknown-note-type` | Note type not in the plugin's table; it was not sent | No, fix the note or refresh the table |
-| `stale-note-id` | The ID no longer exists in Anki; the block was not synced | No, remove the ID line to recreate it |
+| `stale-note-id` | The ID no longer exists in Anki; the block was not synced. Before 4.6.1, text such as `COVID: 19` could be taken for an ID: [see below](#cards-skipped-before-461) | No, remove the ID line to recreate it |
 | `duplicate-note-id` | Two blocks in one file share an ID and overwrite one note | No, remove one ID line |
 | `invalid-custom-regexp` | A custom regexp in settings failed to compile | No, fix the regexp in Settings → Notes |
 | `note-type-mismatch` | Type differs from Anki and cannot be converted (note is left untouched in Anki) | No, enable `Allow Note Type Changes` |
@@ -42,7 +42,7 @@ type differs from Anki. With `everyFile` it also lists media problems.
 | `occlusion-masks-replaced` | The Markdown replaces masks that Anki has, listed in the message. If they were adjusted in Anki and you want them back, run `anki_occlusion_pull` or write them in the block | No |
 | `media-missing` | Embedded file not found in the vault | No |
 | `media-collision` | Two different vault files share the same basename in Anki's flat media folder; nothing was overwritten | No, rename one of the files |
-| `media-differs` | A media file differs from the one of that name in Anki, or Anki does not have it, and [the scan can't tell which side is right](./parity.md#when-an-image-changes). Nothing is sent; [check both](./parity.md#fixing-media-differs). A real scan reports this once per change, with the image as `file`; an `everyFile` dry-run reports it every time, with the citing note as `file` | No |
+| `media-differs` | A media file differs from the one of that name in Anki, or Anki does not have it, and [the scan can't tell which side is right](./parity.md#when-an-image-changes). Nothing is sent; [check both](./parity.md#fixing-media-differs). A real scan reports this once per change, with the image as `file`; a full dry-run reports it every time, with the citing note as `file` | No |
 | `file-changed` | File was edited, deleted or locked while the sync was in flight; IDs were not written and freshly added notes were rolled back best-effort | Yes |
 | `tag-list` | Reading the tag list from Anki failed during sync | No |
 | `ankiweb-sync` | Local sync worked, the AnkiWeb sync did not | No |
@@ -53,6 +53,13 @@ type differs from Anki. With `everyFile` it also lists media problems.
 "Tried again" means the file keeps counting as changed, so the next scan processes
 it again and resends all of its notes. A problem you must fix yourself is reported
 once, when the file is scanned; it does not repeat until the file changes.
+
+### Cards skipped before 4.6.1
+
+Older versions read [text that looks like an ID](./sync.md#ids), such as `COVID: 19` at the
+end of a card, as the note's ID, and skipped the card as `stale-note-id`. Updating is not
+enough to create it, because its file still counts as unchanged. Edit the file, or use
+`Clear File Hash Cache` (Settings → Actions) once, and scan.
 
 ## Local API / MCP
 

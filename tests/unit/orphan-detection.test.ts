@@ -96,3 +96,56 @@ describe('findOrphanedNoteIds', () => {
 		expect(findOrphanedNoteIds({ 'a.md': [2], 'b.md': [2] }, { 'a.md': [], 'b.md': [] }, existing)).toEqual([2])
 	})
 })
+
+describe('a word that ends in ID', () => {
+	const scan = (content: string) => {
+		const data = createParsedSettings({ EXISTING_IDS: new Set([1700000000123]) })
+		const file = new AllFile(content, 'note.md', '', createFileData(data, 'Default', []), {} as CachedMetadata)
+		file.scanFile()
+		return file
+	}
+
+	it('is card text, so the card is new and keeps its line', () => {
+		const file = scan('START\nBasic\nFront: Virus?\nBack: COVID: 19\nEND\n')
+		expect(file.getNoteIdsInFile()).toEqual([])
+		expect(file.notes_to_edit).toEqual([])
+		expect(file.all_notes_to_add.map((note) => note.fields['Back'])).toEqual(['COVID: 19'])
+	})
+
+	it.each(['Patient ID: 19', 'ID: 42'])('is card text on the last line of a block: %s', (back) => {
+		const file = scan(`START\nBasic\nFront: q\nBack: ${back}\nEND\n`)
+		expect(file.notes_to_edit).toEqual([])
+		expect(file.all_notes_to_add.map((note) => note.fields['Back'])).toEqual([back])
+	})
+
+	it.each(['a <!--ID: 1700000000123-->', 'a ID: 1700000000123', 'a\n  ID: 1700000000123'])(
+		'still reads the real ID of a block: %j',
+		(end) => {
+			const file = scan(`START\nBasic\nFront: q\nBack: ${end}\nEND\n`)
+			expect(file.notes_to_edit.map((note) => note.identifier)).toEqual([1700000000123])
+			expect(file.all_notes_to_add).toEqual([])
+		}
+	)
+
+	it('does not hide the real ID of an inline note', () => {
+		const file = scan('STARTI[Basic] Virus? Back: COVID: 19 <!--ID: 1700000000123-->ENDI\n')
+		expect(file.notes_to_edit.map((note) => note.identifier)).toEqual([1700000000123])
+	})
+
+	it('still reads a real ID glued to the text of an inline note', () => {
+		const file = scan('STARTI[Basic] Virus? Back: fluID: 1700000000123 ENDI\n')
+		expect(file.getNoteIdsInFile()).toEqual([1700000000123])
+		expect(file.notes_to_edit.map((note) => note.identifier)).toEqual([1700000000123])
+	})
+})
+
+describe('DELETE inside a fenced code block', () => {
+	it('deletes nothing and stays in the file; one outside still works', () => {
+		const example = '```\nDELETE\n<!--ID: 999-->\n```\n'
+		const file = makeFile(`${example}\nDELETE\n<!--ID: 888-->\n`)
+		file.scanDeletions()
+		expect(file.notes_to_delete).toEqual([888])
+		file.removeEmpties()
+		expect(file.file).toBe(`${example}\n\n`)
+	})
+})
