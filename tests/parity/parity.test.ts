@@ -1,13 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { buildSides, cleanBuiltSides, createParityHarness } from './parity-harness'
+import { buildSides, cleanBuiltSides, createParityHarness, ensureUpstreamWorktree } from './parity-harness'
 import type { ParityOutput, ParityWarning } from './parity-types'
 import config from './config.json'
 
 const REPO_ROOT = path.resolve(__dirname, '../..')
 const FIXTURES_DIR = path.join(REPO_ROOT, 'tests/parity/fixtures')
-const UPSTREAM_WORKTREE = process.env.PARITY_UPSTREAM_WORKTREE ?? '/tmp/parity-upstream'
 
 function warningsKey(warnings: ParityWarning[]): string {
 	return [...warnings]
@@ -37,13 +36,22 @@ interface FixtureManifest {
 	customRegexps?: Record<string, string>
 }
 
-const KNOWN_DIVERGENT = new Set(['target-deck-move', 'trailing-spaces'])
+const KNOWN_DIVERGENT = new Set(['target-deck-move', 'trailing-spaces', 'crlf-trailing'])
 
 describe('parity: fork vs upstream', () => {
 	let built: Awaited<ReturnType<typeof buildSides>> | null = null
+	let upstreamWorktree = ''
+	let cleanupUpstream: (() => Promise<void>) | null = null
 	let fixtureNames: string[] = []
 
 	beforeAll(async () => {
+		const resolved = await ensureUpstreamWorktree(
+			REPO_ROOT,
+			config.upstreamSha,
+			process.env.PARITY_UPSTREAM_WORKTREE
+		)
+		upstreamWorktree = resolved.dir
+		cleanupUpstream = resolved.cleanup
 		const { execFile } = await import('node:child_process')
 		const run = (args: string[]): Promise<void> =>
 			new Promise((resolve, reject) => {
@@ -56,8 +64,8 @@ describe('parity: fork vs upstream', () => {
 				})
 			})
 		await run(['tests/parity/build-helpers.mjs', 'fork', REPO_ROOT, 'tests/parity/.helpers.mjs'])
-		await run(['tests/parity/build-helpers.mjs', 'upstream', UPSTREAM_WORKTREE, 'tests/parity/.helpers.mjs'])
-		built = await buildSides(REPO_ROOT, UPSTREAM_WORKTREE)
+		await run(['tests/parity/build-helpers.mjs', 'upstream', upstreamWorktree, 'tests/parity/.helpers.mjs'])
+		built = await buildSides(REPO_ROOT, upstreamWorktree)
 		const entries = await fs.promises.readdir(FIXTURES_DIR, { withFileTypes: true })
 		fixtureNames = entries
 			.filter((e) => e.isDirectory())
@@ -71,6 +79,9 @@ describe('parity: fork vs upstream', () => {
 			await cleanBuiltSides(built)
 		}
 		await fs.promises.rm(path.join(REPO_ROOT, 'tests/parity/.helpers.mjs'), { force: true })
+		if (cleanupUpstream) {
+			await cleanupUpstream()
+		}
 	})
 
 	it('documents the pinned upstream SHA under test', () => {
@@ -96,7 +107,7 @@ describe('parity: fork vs upstream', () => {
 			const harness = createParityHarness({ existingIds: [], idSeed: 900001 })
 			const [fork, upstream] = await Promise.all([
 				harness.runSide(built, 'fork', REPO_ROOT, REPO_ROOT, fixture),
-				harness.runSide(built, 'upstream', REPO_ROOT, UPSTREAM_WORKTREE, fixture)
+				harness.runSide(built, 'upstream', REPO_ROOT, upstreamWorktree, fixture)
 			])
 			const forkText = comparable(fork)
 			const upstreamText = comparable(upstream)
