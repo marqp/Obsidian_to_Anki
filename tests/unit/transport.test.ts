@@ -5,6 +5,7 @@ import {
 	FetchTransport,
 	ObsidianRequestUrlTransport,
 	assertResponseShape,
+	hasConfiguredApiKey,
 	setTransport,
 	invoke,
 	parse,
@@ -204,6 +205,29 @@ describe('Transport hardening: timeout + response shape', () => {
 			await assertion
 		} finally {
 			vi.useRealTimers()
+			globalThis.fetch = originalFetch
+		}
+	})
+
+	it('hasConfiguredApiKey reflects active transport key state and FetchTransport checks res.ok', async () => {
+		setTransport(new ObsidianRequestUrlTransport(8765, ''))
+		expect(hasConfiguredApiKey()).toBe(false)
+		setTransport(new ObsidianRequestUrlTransport(8765, 'secret'))
+		expect(hasConfiguredApiKey()).toBe(true)
+		setTransport(new FetchTransport(8765, 'secret'))
+		expect(hasConfiguredApiKey()).toBe(true)
+		setTransport(new FetchTransport(8765, ''))
+		expect(hasConfiguredApiKey()).toBe(false)
+
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = vi.fn().mockResolvedValue({
+			ok: false,
+			status: 404,
+			json: async () => ({})
+		}) as unknown as typeof fetch
+		try {
+			await expect(new FetchTransport(8765).invoke('version')).rejects.toThrow(/Unexpected HTTP status 404/)
+		} finally {
 			globalThis.fetch = originalFetch
 		}
 	})

@@ -14,7 +14,8 @@ export class AnkiConnectError extends Error {
 }
 
 export interface AnkiTransport {
-	invoke<T = unknown>(action: string, params?: Record<string, unknown>): Promise<T>
+	readonly hasApiKey?: boolean
+	invoke(action: string, params?: Record<string, unknown>): Promise<unknown>
 }
 
 /** Upper bound for a single AnkiConnect round-trip (previously unbounded). */
@@ -25,10 +26,18 @@ export const REQUEST_TIMEOUT_MS = 30_000
  * timers, no Node imports) so both transports share it. The timer is always
  * cleared; slow-but-finite bulk multis on huge vaults stay well under it.
  */
-export function withRequestTimeout<T>(promise: Promise<T>, action: string, ms = REQUEST_TIMEOUT_MS): Promise<T> {
+export function withRequestTimeout<T>(
+	promise: Promise<T>,
+	action: string,
+	ms = REQUEST_TIMEOUT_MS,
+	onTimeout?: () => void
+): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const timeout = new Promise<T>((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`AnkiConnect request timed out after ${ms}ms: ${action}`)), ms)
+		timer = setTimeout(() => {
+			onTimeout?.()
+			reject(new Error(`AnkiConnect request timed out after ${ms}ms: ${action}`))
+		}, ms)
 	})
 	return Promise.race([promise, timeout]).finally(() => {
 		if (timer !== undefined) {
@@ -85,7 +94,11 @@ export class ObsidianRequestUrlTransport implements AnkiTransport {
 		private apiKey = ''
 	) {}
 
-	async invoke<T = unknown>(action: string, params: Record<string, unknown> = {}): Promise<T> {
+	get hasApiKey(): boolean {
+		return this.apiKey.length > 0
+	}
+
+	async invoke(action: string, params: Record<string, unknown> = {}): Promise<unknown> {
 		try {
 			const res = await withRequestTimeout(
 				requestUrl({
@@ -101,7 +114,7 @@ export class ObsidianRequestUrlTransport implements AnkiTransport {
 			if (data.error) {
 				throw new AnkiConnectError(action, data.error)
 			}
-			return data.result as T
+			return data.result
 		} catch (e) {
 			if (e instanceof AnkiConnectError) throw e
 			throw new Error(`Failed to connect to Anki: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
@@ -115,22 +128,35 @@ export class FetchTransport implements AnkiTransport {
 		private apiKey = ''
 	) {}
 
-	async invoke<T = unknown>(action: string, params: Record<string, unknown> = {}): Promise<T> {
+	get hasApiKey(): boolean {
+		return this.apiKey.length > 0
+	}
+
+	async invoke(action: string, params: Record<string, unknown> = {}): Promise<unknown> {
 		try {
-			const res = await withRequestTimeout(
-				fetch('http://127.0.0.1:' + this.port.toString(), {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify(buildPayload(action, params, this.apiKey))
-				}),
-				action
+			const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+			const data = await withRequestTimeout(
+				(async () => {
+					const res = await fetch('http://127.0.0.1:' + this.port.toString(), {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(buildPayload(action, params, this.apiKey)),
+						...(controller ? { signal: controller.signal } : {})
+					})
+					if (res.ok === false) {
+						throw new Error(`Unexpected HTTP status ${res.status}`)
+					}
+					return await res.json()
+				})(),
+				action,
+				REQUEST_TIMEOUT_MS,
+				() => controller?.abort()
 			)
-			const data = await res.json()
 			assertResponseShape(action, data)
 			if (data.error) {
 				throw new AnkiConnectError(action, data.error)
 			}
-			return data.result as T
+			return data.result
 		} catch (e) {
 			if (e instanceof AnkiConnectError) throw e
 			throw new Error(`Failed to connect to Anki: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
@@ -142,6 +168,11 @@ let activeTransport: AnkiTransport = new ObsidianRequestUrlTransport()
 
 export function setTransport(transport: AnkiTransport): void {
 	activeTransport = transport
+}
+
+/** True when the active transport sends an AnkiConnect API key. */
+export function hasConfiguredApiKey(): boolean {
+	return activeTransport.hasApiKey === true
 }
 
 export interface AnkiConnectRequest {
@@ -168,7 +199,7 @@ function isCollectionBusy(error: unknown): error is AnkiConnectError {
 export async function invoke<T = unknown>(action: string, params: Record<string, unknown> = {}): Promise<T> {
 	for (const wait of COLLECTION_BUSY_WAITS_MS) {
 		try {
-			return await activeTransport.invoke<T>(action, params)
+			return (await activeTransport.invoke(action, params)) as T
 		} catch (error) {
 			if (!isCollectionBusy(error)) {
 				throw error
@@ -177,7 +208,7 @@ export async function invoke<T = unknown>(action: string, params: Record<string,
 		await new Promise((resolve) => setTimeout(resolve, wait))
 	}
 	try {
-		return await activeTransport.invoke<T>(action, params)
+		return (await activeTransport.invoke(action, params)) as T
 	} catch (error) {
 		if (isCollectionBusy(error)) {
 			throw new AnkiConnectError(
