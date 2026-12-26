@@ -153,6 +153,32 @@ describe('SettingsTab Folder Table Optimizations', () => {
 		expect(plugin.settings.CONTEXT_FIELDS['Basic']).toBeUndefined()
 	})
 
+	it.each([true, false])(
+		'asks Anki for missing note types when the Notes tab opens (Anki open: %s)',
+		async (open) => {
+			const plugin = createMockPlugin()
+			plugin.ensureNoteTypes = vi.fn(async () => {
+				plugin.note_types = open ? ['Basic'] : []
+				return open
+			})
+			const tab = new SettingsTab(plugin.app, plugin)
+			tab.get_folders = () => []
+			tab.activeTab = 'notes'
+			const render = vi.spyOn(tab, 'setup_display')
+			const table = vi.spyOn(tab, 'setup_note_table').mockImplementation((panel) => {
+				Object.assign(panel, { isConnected: true })
+			})
+			vi.spyOn(tab, 'setup_syntax').mockImplementation(() => undefined)
+
+			tab.setup_display()
+			await new Promise((resolve) => setTimeout(resolve, 0))
+
+			expect(plugin.ensureNoteTypes).toHaveBeenCalledTimes(1)
+			expect(render).toHaveBeenCalledTimes(open ? 2 : 1)
+			expect(table).toHaveBeenCalledTimes(open ? 2 : 1)
+		}
+	)
+
 	it('renders tabbed settings with the fork title and one visible panel', () => {
 		const plugin = createMockPlugin({}, {})
 		const tab = new SettingsTab(plugin.app, plugin)

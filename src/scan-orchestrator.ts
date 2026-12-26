@@ -109,6 +109,8 @@ export interface ScanEnvironment {
 	openPreviewModal?: (summary: DryRunSummary, callbacks: PreviewCallbacks) => void
 	/** Progress/cancel UI; unset (tests, headless) scans without one. */
 	createProgress?: () => ScanProgressHandle
+	/** Read Anki's note types when none are known yet (first run with Anki closed). */
+	ensureNoteTypes?: () => Promise<boolean>
 }
 
 /** Production environment; loadState/commitScanResults stay plugin-owned. */
@@ -120,6 +122,7 @@ export function createScanEnvironment(
 		shouldConfirmSync(): boolean
 		openPreviewModal?: (summary: DryRunSummary, callbacks: PreviewCallbacks) => void
 		createProgress?: () => ScanProgressHandle
+		ensureNoteTypes?: () => Promise<boolean>
 	}
 ): ScanEnvironment {
 	return {
@@ -132,6 +135,7 @@ export function createScanEnvironment(
 		shouldConfirmSync: options.shouldConfirmSync,
 		openPreviewModal: options.openPreviewModal,
 		createProgress: options.createProgress,
+		ensureNoteTypes: options.ensureNoteTypes,
 		launchAnki: (enabled) => launchAnki(enabled),
 		toData: (appArg, settings, fieldsDict) => settingToData(appArg, settings, fieldsDict),
 		createManager: (appArg, data, files, hashes, media) => new FileManager(appArg, data, files, hashes, media)
@@ -580,6 +584,7 @@ export class ScanOrchestrator {
 
 	private async prepareManager(file?: ScanTarget): Promise<{ manager: FileManager; totalFiles: number }> {
 		const { notices } = this.env
+		await this.env.ensureNoteTypes?.()
 		const state = this.env.loadState()
 		const data: ParsedSettings = await this.env.toData(this.env.app, state.settings, state.fieldsDict)
 		const scanDirs = state.settings.Defaults['Scan Directories']

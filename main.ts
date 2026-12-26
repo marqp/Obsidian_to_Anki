@@ -44,6 +44,7 @@ const SCAN_RUNNING = 'A scan is running. Try again when it ends.'
 export default class MyPlugin extends Plugin {
 	declare settings: PluginSettings
 	note_types: Array<string> = []
+	private noteTypesRequest?: Promise<boolean>
 	fields_dict: Record<string, string[]> = {}
 	added_media: string[] = []
 	media_records: MediaRecords = {}
@@ -58,8 +59,9 @@ export default class MyPlugin extends Plugin {
 	private orchestrator?: ScanOrchestrator
 	private unloaded = false
 
-	async getDefaultSettings(): Promise<PluginSettings> {
-		const settings: PluginSettings = {
+	/** The default settings, before Anki is asked for its note types. */
+	private offlineDefaultSettings(): PluginSettings {
+		return {
 			CUSTOM_REGEXPS: {},
 			FILE_LINK_FIELDS: {},
 			CONTEXT_FIELDS: {},
@@ -78,6 +80,10 @@ export default class MyPlugin extends Plugin {
 			Defaults: buildDefaults() as PluginSettings['Defaults'],
 			IGNORED_FILE_GLOBS: [...DEFAULT_IGNORED_FILE_GLOBS]
 		}
+	}
+
+	async getDefaultSettings(): Promise<PluginSettings> {
+		const settings = this.offlineDefaultSettings()
 		/*Making settings from scratch, so need note types*/
 		this.note_types = (await AnkiConnect.invoke('modelNames')) as Array<string>
 		this.fields_dict = await this.generateFieldsDict()
@@ -91,14 +97,50 @@ export default class MyPlugin extends Plugin {
 		return settings
 	}
 
-	async generateFieldsDict(): Promise<Record<string, string[]>> {
+	async generateFieldsDict(noteTypes = this.note_types): Promise<Record<string, string[]>> {
 		const fields_dict: Record<string, string[]> = {}
-		await mapConcurrent(this.note_types, 6, async (note_type) => {
+		await mapConcurrent(noteTypes, 6, async (note_type) => {
 			fields_dict[note_type] = (await AnkiConnect.invoke('modelFieldNames', {
 				modelName: note_type
 			})) as string[]
 		})
 		return fields_dict
+	}
+
+	/**
+	 * Ask Anki for its note types when none are known, as after a first run with Anki closed,
+	 * and save them. Returns false, without throwing, when Anki does not answer.
+	 * Only for after onload(): before the file hashes are loaded, a save would drop them.
+	 */
+	async ensureNoteTypes(): Promise<boolean> {
+		if (this.note_types.length > 0) {
+			return true
+		}
+		this.noteTypesRequest ??= (async () => {
+			const found = await this.readNoteTypes()
+			if (found) {
+				await this.saveAllData().catch((error) =>
+					console.error('[Obsidian_to_Anki] could not save the note types:', error)
+				)
+			}
+			return found
+		})().finally(() => {
+			this.noteTypesRequest = undefined
+		})
+		return await this.noteTypesRequest
+	}
+
+	private async readNoteTypes(): Promise<boolean> {
+		try {
+			const noteTypes = (await AnkiConnect.invoke('modelNames')) as string[]
+			this.fields_dict = await this.generateFieldsDict(noteTypes)
+			this.note_types = noteTypes
+		} catch (error) {
+			console.error('[Obsidian_to_Anki] could not read the note types from Anki:', error)
+			return false
+		}
+		this.regenerateSettingsRegexps()
+		return true
 	}
 
 	async saveDefault(): Promise<void> {
@@ -317,7 +359,8 @@ export default class MyPlugin extends Plugin {
 						isAutoLaunchEnabled: () => this.isAutoLaunchEnabled(),
 						shouldConfirmSync: () => this.isConfirmBeforeSync(),
 						openPreviewModal: (summary, callbacks) => this.openPreviewModal(summary, callbacks),
-						createProgress: () => createProgressNotice()
+						createProgress: () => createProgressNotice(),
+						ensureNoteTypes: () => this.ensureNoteTypes()
 					}
 				)
 			)
@@ -465,6 +508,7 @@ export default class MyPlugin extends Plugin {
 	}
 
 	private async pullDependencies(): Promise<PullDependencies> {
+		await this.ensureNoteTypes()
 		const { vault, metadataCache } = this.app
 		const { Defaults: defaults, Syntax: syntax } = this.settings
 		const data = await settingToData(this.app, this.settings, this.fields_dict)
@@ -507,6 +551,7 @@ export default class MyPlugin extends Plugin {
 	}
 
 	private async importOptions(subjects?: Record<string, string>): Promise<ImportOptions> {
+		await this.ensureNoteTypes()
 		const { Defaults: defaults, Syntax: syntax } = this.settings
 		const data = await settingToData(this.app, this.settings, this.fields_dict)
 		const scanned = defaults['Scan Directories'][0] ?? ''
@@ -584,7 +629,8 @@ export default class MyPlugin extends Plugin {
 				const { details: _details, ...lastReport } = last
 				return { inProgress: orchestrator.isScanning, lastReport }
 			},
-			metadata: () => {
+			metadata: async () => {
+				await this.ensureNoteTypes()
 				const { Defaults: defaults, Syntax: syntax } = this.settings
 				return collectionMetadata(this.fields_dict, {
 					defaultDeck: defaults.Deck,
@@ -697,6 +743,7 @@ export default class MyPlugin extends Plugin {
 		addIcon('anki', ANKI_ICON)
 
 		let snapshot: StoredPluginData | null
+		let firstRunOffline = false
 		try {
 			// Single data.json read per boot; the snapshot is threaded through
 			// the loaders below instead of re-reading from disk each time.
@@ -704,9 +751,27 @@ export default class MyPlugin extends Plugin {
 			// the snapshot is refreshed from disk before the remaining loaders
 			// run (first-run path only; steady state stays at 1 read).
 			snapshot = (await this.loadData()) as StoredPluginData | null
-			this.settings = await this.loadSettings(snapshot)
-			if (snapshot == null) {
-				snapshot = (await this.loadData()) as StoredPluginData | null
+			if (snapshot?.settings) {
+				this.settings = await this.loadSettings(snapshot)
+			} else {
+				try {
+					this.settings = await this.loadSettings(snapshot)
+					snapshot = (await this.loadData()) as StoredPluginData | null
+				} catch (error) {
+					// First run with Anki closed: the settings tab and the commands still register,
+					// and ensureNoteTypes() fills in the note types once Anki answers.
+					console.error('[Obsidian_to_Anki] could not generate the default settings:', error)
+					new Notice(await describeConnectionFailure(), 10000)
+					firstRunOffline = true
+					this.settings = migrateSettings(this.offlineDefaultSettings()).settings
+					snapshot = {
+						'Added Media': [],
+						'File Hashes': {},
+						fields_dict: {},
+						...snapshot,
+						settings: this.settings
+					}
+				}
 			}
 			this.fields_dict = await this.loadFieldsDict(snapshot)
 		} catch (e) {
@@ -718,12 +783,21 @@ export default class MyPlugin extends Plugin {
 		this.syncTransportKey()
 		this.note_types = Object.keys(this.settings['CUSTOM_REGEXPS'])
 		let generatedFieldsDict = false
-		if (Object.keys(this.fields_dict).length == 0) {
+		if (!firstRunOffline && Object.keys(this.fields_dict).length == 0) {
 			new Notice('Need to connect to Anki to generate fields dictionary...')
 			try {
-				this.fields_dict = await this.generateFieldsDict()
-				generatedFieldsDict = true
-				new Notice('Fields dictionary successfully generated!')
+				if (this.note_types.length === 0) {
+					generatedFieldsDict = await this.readNoteTypes()
+				} else {
+					this.fields_dict = await this.generateFieldsDict()
+					generatedFieldsDict = true
+				}
+				new Notice(
+					generatedFieldsDict
+						? 'Fields dictionary successfully generated!'
+						: await describeConnectionFailure(),
+					10000
+				)
 			} catch (e) {
 				// Non-fatal: settings are loaded, the dictionary is rebuilt
 				// on demand (settings tab) once Anki is reachable. Commands
@@ -759,8 +833,8 @@ export default class MyPlugin extends Plugin {
 			onScanFile: () =>
 				runCommand('Scan Current File', async () => {
 					const active = this.app.workspace.getActiveFile()
-					if (active !== null && active.extension !== 'md') {
-						new Notice('Active file is not a Markdown file.')
+					if (active === null || active.extension !== 'md') {
+						new Notice('No active Markdown file to scan.')
 						return
 					}
 					await orchestrator.scanVault(active)

@@ -680,6 +680,9 @@ export class SettingsTab extends PluginSettingTab {
 			} else if (id === 'notes') {
 				this.setup_note_table(panel)
 				this.setup_syntax(panel)
+				if (this.plugin.note_types.length === 0) {
+					void this.loadNoteTypes(panel)
+				}
 			} else if (id === 'folders') {
 				this.setup_folder_table(panel)
 				this.setup_ignore_files(panel)
@@ -710,6 +713,14 @@ export class SettingsTab extends PluginSettingTab {
 			button.addEventListener('click', () => activateTab(tab.id))
 		}
 		activateTab(this.activeTab)
+	}
+
+	/** First run with Anki closed left the table empty: fill it in if Anki answers now. */
+	private async loadNoteTypes(panel: HTMLElement): Promise<void> {
+		await this.plugin.ensureNoteTypes()
+		if (this.plugin.note_types.length > 0 && panel.isConnected && this.activeTab === 'notes') {
+			this.setup_display()
+		}
 	}
 
 	async display() {
